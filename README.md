@@ -19,6 +19,14 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 - **Incremental and safe:** originals are never changed; a manifest skips anything already converted; outputs are written atomically.
 - **Layouts:** mirror source folders, flat, or `YYYY/YYYY-MM-DD`.
 
+## Desktop app
+
+```bash
+frameferry-gui
+```
+
+Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), or click **Choose photos or videos…** (on macOS the picker's sidebar includes your Photos library). Each item is detected as a photo or video by its contents, shown with the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
+
 ## Install
 
 A single Rust binary that drives `ffmpeg` (and `gphoto2` / `osxphotos` for device and Photos import).
@@ -26,10 +34,10 @@ A single Rust binary that drives `ffmpeg` (and `gphoto2` / `osxphotos` for devic
 ```bash
 # macOS
 brew install ffmpeg gphoto2 && pipx install osxphotos
-cargo install --git https://github.com/drakeg/frameferry
+cargo install --git https://github.com/drakeg/frameferry   # installs frameferry and frameferry-gui
 
 # Debian/Ubuntu
-sudo apt install ffmpeg gphoto2 libheif-examples
+sudo apt install ffmpeg gphoto2 libheif-examples libgtk-3-dev   # GTK only needed to build the desktop app
 cargo install --git https://github.com/drakeg/frameferry
 
 frameferry doctor   # checks ffmpeg, HEIC support, gphoto2, osxphotos and connected devices

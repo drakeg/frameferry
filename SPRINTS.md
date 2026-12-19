@@ -20,6 +20,18 @@ Sprints are large batches: build a lot, test, fix, then the next batch. Each spr
 
 **Acceptance:** each video preset produces the expected codec/audio verified by ffprobe; HEIC converts upright; a second run converts nothing.
 
+## Sprint 1b — Desktop app (2026-12-19)
+
+**Goal:** Let users drop items from Photos/Finder or pick them in a dialog, with automatic photo/video handling.
+
+- [x] `frameferry-gui` (egui): drop zone, multi-select file picker, per-item photo/video detection and target format, preset/output/date-folder/HDR options, progress, open output
+- [x] macOS: accepts Photos file promises and file URLs on the window's content view
+- [x] Content sniffing (HEIC/MOV/MP4/JPEG/PNG/TIFF/WebP/AVI) for files without a useful extension
+- [x] Builds and clippy-clean on macOS 27 (arm64) and Linux; app launches on macOS
+- [ ] Manual check: drag several items from Photos and from Finder on macOS; drag from Nautilus/Dolphin on Linux
+
+**Acceptance:** dropping a mixed selection from Photos produces JPEGs for photos and MP4s for videos with the `editor` preset.
+
 ## Sprint 2 — Real-device hardening + polish
 
 **Goal:** Validate on a physical iPhone/iPad (macOS and Linux), cover Dolby Vision, slo-mo and Cinematic clips, and add a progress bar and JSON report.

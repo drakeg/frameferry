@@ -10,4 +10,4 @@ services:
     build:
       context: .
       target: build
-    command: ["cargo", "test", "--locked"]
+    command: ["cargo", "test", "--locked", "--no-default-features"]
