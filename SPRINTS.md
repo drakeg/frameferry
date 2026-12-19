@@ -15,7 +15,7 @@ Sprints are large batches: build a lot, test, fix, then the next batch. Each spr
 - [x] Stills: HEIC → JPEG/TIFF/PNG with upright pixels, EXIF and ICC kept; DNG/GIF passed through
 - [x] Live Photo handling, mirror/flat/date layouts, manifest-based incremental runs, parallel jobs, dry run, `doctor`
 - [x] 20 unit + integration tests passing locally (ffmpeg 7, Python 3.13)
-- [ ] First green CI run on GitHub (macOS runner, Docker job)
+- [x] First green CI run on GitHub (Ubuntu + macOS, Docker, CodeQL)
 
 **Acceptance:** each video preset produces the expected codec/audio verified by ffprobe; HEIC converts upright; a second run converts nothing.
 

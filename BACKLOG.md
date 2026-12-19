@@ -5,7 +5,7 @@
 | P0 | Folder / device / Photos sources | Sprint 1 | Implemented |
 | P0 | editor / prores / dnxhr / original presets with CFR + HDR handling | Sprint 1 | Implemented |
 | P0 | HEIC conversion keeping orientation, EXIF, ICC | Sprint 1 | Implemented |
-| P0 | Incremental manifest, atomic writes, tests, CI, Docker | Sprint 1 | Implemented, first CI run pending |
+| P0 | Incremental manifest, atomic writes, tests, CI, Docker | Sprint 1 | Implemented, CI green |
 | P1 | Real-device test on iPhone + iPad (macOS and Linux) | Sprint 2 | Planned |
 | P1 | Slo-mo (120/240 fps) keep-rate option and Cinematic/Dolby Vision fixtures | Sprint 2 | Planned |
 | P1 | Progress bar, `--json` report, per-file log | Sprint 2 | Planned |
