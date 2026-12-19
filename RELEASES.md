@@ -12,4 +12,4 @@ Prefer Conventional Commits to clarify changes, but manually verify impact befor
 
 | Version | Date | Notes |
 | --- | --- | --- |
-| Unreleased (0.1.0) | 2026-12-19 | Sprint 1 MVP: device/Photos/folder sources, four presets, HEIC conversion, Live Photos, incremental manifest. |
+| Unreleased (0.1.0) | 2026-12-19 | Sprint 1 MVP (Rust): device/Photos/folder sources, four presets, HEIC conversion, Live Photos, incremental manifest. |
