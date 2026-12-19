@@ -16,7 +16,7 @@ Sprints are large batches: build a lot, test, fix, then the next batch. Each spr
 - [x] Stills: HEIC → JPEG/TIFF/PNG (sips on macOS, heif-convert/ffmpeg on Linux); DNG/GIF passed through
 - [x] Live Photo handling, mirror/flat/date layouts, manifest-based incremental runs, parallel jobs, dry run, `doctor`
 - [x] 11 unit + end-to-end tests passing locally (Rust 1.97, ffmpeg 7); fmt + clippy clean
-- [ ] Green CI on GitHub for the Rust build (Ubuntu + macOS, Docker, CodeQL)
+- [x] Green CI on GitHub for the Rust build (Ubuntu + macOS, Docker, CodeQL)
 
 **Acceptance:** each video preset produces the expected codec/audio verified by ffprobe; HEIC converts upright; a second run converts nothing.
 
