@@ -9,7 +9,7 @@ use block2::RcBlock;
 use eframe::egui;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-use objc2::{msg_send, sel, ClassType};
+use objc2::{msg_send, sel, ClassType, Message};
 use objc2_app_kit::{NSFilePromiseReceiver, NSPasteboard, NSPasteboardTypeFileURL, NSView};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -161,7 +161,7 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
         );
         let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
         let mut types: Vec<Retained<NSString>> = promise_types.to_vec();
-        types.push(NSPasteboardTypeFileURL.copy());
+        types.push(NSPasteboardTypeFileURL.retain());
         view.registerForDraggedTypes(&NSArray::from_retained_slice(&types));
     }
 }
