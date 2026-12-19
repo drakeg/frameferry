@@ -2,7 +2,7 @@
 
 use crate::presets::Preset;
 use crate::probe::{probe, VideoInfo};
-use crate::sources::{ext_of, is_image, is_video, which};
+use crate::sources::{ext_of, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -91,14 +91,15 @@ pub fn target(src: &Path, preset: &Preset) -> Result<(String, Kind)> {
         ".{}",
         src.extension().and_then(|e| e.to_str()).unwrap_or("")
     );
-    if is_video(src) {
+    let kind = media_kind(src);
+    if kind == Some(MediaKind::Video) {
         return Ok(if preset.copy_video {
             (original, Kind::Copy)
         } else {
             (preset.video_ext.into(), Kind::Video)
         });
     }
-    if !is_image(src) {
+    if kind != Some(MediaKind::Photo) {
         bail!("unsupported file type: {}", src.display());
     }
     match preset.image_ext {
@@ -283,7 +284,42 @@ fn save_manifest(out_dir: &Path, m: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-pub fn run(jobs: Vec<Job>, opts: &Options) -> Result<Report> {
+/// Progress events emitted while converting.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Done {
+        src: PathBuf,
+        dst: PathBuf,
+        finished: usize,
+        total: usize,
+    },
+    Failed {
+        src: PathBuf,
+        error: String,
+        finished: usize,
+        total: usize,
+    },
+}
+
+/// Print progress to the terminal (used by the CLI).
+pub fn print_event(e: Event) {
+    match e {
+        Event::Done {
+            dst,
+            finished,
+            total,
+            ..
+        } => {
+            println!(
+                "[{finished}/{total}] {}",
+                dst.file_name().unwrap_or_default().to_string_lossy()
+            )
+        }
+        Event::Failed { src, error, .. } => eprintln!("FAILED {}: {error}", src.display()),
+    }
+}
+
+pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) -> Result<Report> {
     let mut report = Report::default();
     let manifest = load_manifest(&opts.out_dir);
     let mut todo = vec![];
@@ -324,15 +360,24 @@ pub fn run(jobs: Vec<Job>, opts: &Options) -> Result<Report> {
                         if let Err(e) = save_manifest(&opts.out_dir, manifest) {
                             eprintln!("warning: could not save manifest: {e}");
                         }
-                        let n = report.done.len() + report.failed.len();
-                        println!(
-                            "[{n}/{total}] {}",
-                            job.dst.file_name().unwrap_or_default().to_string_lossy()
-                        );
+                        let finished = report.done.len() + report.failed.len();
+                        on_event(Event::Done {
+                            src: job.src.clone(),
+                            dst: job.dst.clone(),
+                            finished,
+                            total,
+                        });
                     }
                     Err(e) => {
-                        eprintln!("FAILED {}: {e:#}", job.src.display());
-                        report.failed.push((job.src.clone(), format!("{e:#}")));
+                        let error = format!("{e:#}");
+                        report.failed.push((job.src.clone(), error.clone()));
+                        let finished = report.done.len() + report.failed.len();
+                        on_event(Event::Failed {
+                            src: job.src.clone(),
+                            error,
+                            finished,
+                            total,
+                        });
                     }
                 }
             });

@@ -26,6 +26,54 @@ pub fn is_video(p: &Path) -> bool {
     VIDEO_EXTS.contains(&ext_of(p).as_str())
 }
 
+/// Photo or video, decided by extension and, when that is missing or unknown, by file contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Photo,
+    Video,
+}
+
+pub fn media_kind(p: &Path) -> Option<MediaKind> {
+    if is_image(p) {
+        return Some(MediaKind::Photo);
+    }
+    if is_video(p) {
+        return Some(MediaKind::Video);
+    }
+    let mut head = [0u8; 16];
+    let n = std::fs::File::open(p)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .ok()?;
+    sniff(&head[..n])
+}
+
+/// Identify common Apple/camera formats from their first bytes.
+pub fn sniff(b: &[u8]) -> Option<MediaKind> {
+    use MediaKind::{Photo, Video};
+    if b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"\x89PNG")
+        || b.starts_with(b"GIF8")
+        || b.starts_with(b"II*\0")
+        || b.starts_with(b"MM\0*")
+    {
+        return Some(Photo);
+    }
+    if b.len() >= 12 && &b[..4] == b"RIFF" {
+        return match &b[8..12] {
+            b"WEBP" => Some(Photo),
+            b"AVI " => Some(Video),
+            _ => None,
+        };
+    }
+    if b.len() >= 12 && &b[4..8] == b"ftyp" {
+        return Some(match &b[8..12] {
+            b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" | b"avif" => Photo,
+            _ => Video,
+        });
+    }
+    None
+}
+
 pub fn which(tool: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|d| d.join(tool).is_file()))
@@ -183,6 +231,19 @@ mod tests {
         v.iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn sniffing() {
+        use MediaKind::*;
+        assert_eq!(sniff(b"\0\0\0\x18ftypheic\0\0"), Some(Photo));
+        assert_eq!(sniff(b"\0\0\0\x14ftypqt  \0\0"), Some(Video));
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE1]), Some(Photo));
+        assert_eq!(sniff(b"hello world"), None);
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("export_noext");
+        std::fs::write(&f, b"\0\0\0\x18ftypmp42\0\0").unwrap();
+        assert_eq!(media_kind(&f), Some(Video));
     }
 
     #[test]

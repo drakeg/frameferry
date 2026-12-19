@@ -2,7 +2,6 @@
 name = "frameferry"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
 description = "Pull photos and videos from iPhone, iPad or Apple Photos and convert them into editor-friendly files."
 license = "MIT"
 repository = "https://github.com/drakeg/frameferry"
@@ -14,6 +13,9 @@ categories = ["command-line-utilities", "multimedia::video"]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+rfd = { version = "0.18.0", optional = true }
 serde_json = "1"
 sha2 = "0.10"
 walkdir = "2"
@@ -24,3 +26,23 @@ tempfile = "3"
 [profile.release]
 lto = true
 strip = true
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", optional = true }
+objc2 = { version = "0.6.5", optional = true }
+objc2-app-kit = { version = "0.3.2", features = ["NSFilePromiseReceiver", "NSPasteboard", "NSDragging", "NSView", "NSResponder"], optional = true }
+objc2-foundation = { version = "0.3.2", optional = true }
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd", "dep:raw-window-handle", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:block2"]
+
+[[bin]]
+name = "frameferry"
+path = "src/main.rs"
+
+[[bin]]
+name = "frameferry-gui"
+path = "src/bin/gui/main.rs"
+required-features = ["gui"]

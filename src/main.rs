@@ -1,13 +1,9 @@
 //! FrameFerry: pull photos/videos from iPhone, iPad or Apple Photos and convert them for video editors.
 
-mod convert;
-mod presets;
-mod probe;
-mod sources;
-
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use convert::{Layout, Options};
+use frameferry::convert::{self, Layout, Options};
+use frameferry::{presets, sources};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -106,7 +102,11 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
         dry_run: c.dry_run,
         force: c.force,
     };
-    let rep = convert::run(convert::plan(&files, root, &opts)?, &opts)?;
+    let rep = convert::run(
+        convert::plan(&files, root, &opts)?,
+        &opts,
+        &convert::print_event,
+    )?;
     println!(
         "done: {} converted, {} already done, {} failed",
         rep.done.len(),
