@@ -12,5 +12,6 @@ Prefer Conventional Commits to clarify changes, but manually verify impact befor
 
 | Version | Date | Notes |
 | --- | --- | --- |
+| Unreleased (0.1.0) | 2026-12-19 | Sprint 2 batch 2: `device --via ifuse` / `--mount`, Dolby Vision detection + warning, Cinematic main-track mapping, content-first photo/video detection, sips→ffmpeg still fallback, swscale HDR tone-mapping when ffmpeg lacks zscale, Linux heif-convert metadata test, 500-item stress test. |
 | Unreleased (0.1.0) | 2026-12-19 | Sprint 2 batch 1: `--slomo`, exiftool metadata copy and `--no-metadata`, progress bar, `--json` report, macOS .app bundle + icon, Linux .desktop entry. |
 | Unreleased (0.1.0) | 2026-12-19 | Sprint 1 MVP (Rust): device/Photos/folder sources, four presets, HEIC conversion, Live Photos, incremental manifest. |

@@ -14,7 +14,8 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 
 - **Three sources:** a USB-connected iPhone/iPad (`device`), the macOS Photos app including iCloud originals (`photos`), or any folder — AirDrop, Image Capture, a mounted phone or a backup (`convert`).
 - **Editor presets:** `editor` (H.264/AAC MP4 + JPEG — Filmora, CapCut, iMovie, Premiere, Final Cut, Shotcut, Kdenlive), `prores` (ProRes 422 HQ + TIFF), `dnxhr` (DNxHR HQ + PCM + PNG — DaVinci Resolve on Linux), `original` (plain copy).
-- **Fixes the iPhone quirks:** constant frame rate, HDR→SDR tone-mapping (or `--keep-hdr`), rotation, even dimensions, HEIC → JPEG/TIFF/PNG (via `sips` on macOS, `heif-convert` or ffmpeg on Linux).
+- **Fixes the iPhone quirks:** constant frame rate, HDR→SDR tone-mapping (or `--keep-hdr`), rotation, even dimensions, HEIC → JPEG/TIFF/PNG (via `sips` on macOS with an ffmpeg fallback, `heif-convert` or ffmpeg on Linux). Photo vs. video is decided by file contents, so a clip with the wrong extension is still treated as video.
+- **Dolby Vision and Cinematic clips:** Dolby Vision is detected; re-encoding keeps the HLG/HDR10 base layer (tone-mapped or `--keep-hdr`) and the report warns that the Dolby Vision layer was dropped — use `-p original` to keep it. Cinematic-mode clips convert their main picture track; the depth/disparity track is left out.
 - **Live Photos:** keep both parts, only the still, or only the motion clip.
 - **Incremental and safe:** originals are never changed; a manifest skips anything already converted; outputs are written atomically.
 - **Layouts:** mirror source folders, flat, or `YYYY/YYYY-MM-DD`.
@@ -39,7 +40,7 @@ The macOS bundle is ad-hoc signed, not notarized: the first time, right-click it
 
 ## Install
 
-A single Rust binary that drives `ffmpeg` (and `gphoto2` / `osxphotos` for device and Photos import).
+A single Rust binary that drives `ffmpeg` (and `gphoto2` or `ifuse` / `osxphotos` for device and Photos import). HDR tone-mapping uses ffmpeg's `zscale` when your build has it and swscale otherwise (Homebrew's ffmpeg has no `zscale`); `frameferry doctor` shows which.
 
 ```bash
 # macOS
@@ -47,7 +48,7 @@ brew install ffmpeg gphoto2 && pipx install osxphotos
 cargo install --git https://github.com/drakeg/frameferry   # installs frameferry and frameferry-gui
 
 # Debian/Ubuntu
-sudo apt install ffmpeg gphoto2 libheif-examples libgtk-3-dev   # GTK only needed to build the desktop app
+sudo apt install ffmpeg gphoto2 libheif-examples libheif-plugin-libde265 libgtk-3-dev   # GTK only needed to build the desktop app
 cargo install --git https://github.com/drakeg/frameferry
 
 frameferry doctor   # checks ffmpeg, HEIC support, gphoto2, osxphotos and connected devices
@@ -58,6 +59,9 @@ frameferry doctor   # checks ffmpeg, HEIC support, gphoto2, osxphotos and connec
 ```bash
 # iPhone/iPad over USB: unlock it, tap "Trust", then
 frameferry device -o ~/Videos/trip -p editor --layout date
+#   --via gphoto2 (PTP)  or  --via ifuse (mounts the camera roll; Linux: apt install ifuse,
+#   macOS: macFUSE + brew install gromgit/fuse/ifuse-mac). Default --via auto prefers ifuse
+#   when it sees a device. Already mounted? frameferry device --mount /path/to/mount -o ...
 
 # Apple Photos (macOS), one album, since a date
 frameferry photos -o ~/Videos/trip --album "Florida 2026" --since 2026-12-01 -p prores
@@ -81,7 +85,8 @@ Add `--dry-run` to preview, `-j 4` for more parallel work, `--force` to redo fil
 ```bash
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
 cargo test                         # unit + ffmpeg end-to-end tests
-docker compose run --rm test       # same suite in a Linux container
+cargo test --release --test cli -- --ignored   # 500-item library stress run (~1-2 min)
+docker compose run --rm test       # same suite in a Linux container (covers heif-convert)
 ```
 
 CI runs on Ubuntu and macOS, plus the Docker suite and CodeQL.

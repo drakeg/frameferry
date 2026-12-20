@@ -50,8 +50,11 @@ fn make_clip(path: &Path, hdr: bool) {
         "-pix_fmt",
     ]);
     if hdr {
+        // setparams tags the frames; newer ffmpeg ignores -color_trc alone on lavfi input
         cmd.args([
             "yuv420p10le",
+            "-vf",
+            "setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
             "-color_trc",
             "arib-std-b67",
             "-color_primaries",
@@ -68,6 +71,9 @@ fn make_clip(path: &Path, hdr: bool) {
         .status()
         .unwrap()
         .success());
+    if hdr {
+        assert_eq!(video_stream(path)["color_transfer"], "arib-std-b67");
+    }
 }
 
 #[test]
@@ -418,4 +424,439 @@ fn metadata_survives_conversion() {
     .status
     .success());
     assert!(out2.join("IMG_0005.tif").exists());
+}
+
+fn tool_ok(tool: &str, arg: &str) -> bool {
+    Command::new(tool)
+        .arg(arg)
+        .output()
+        .is_ok_and(|o| o.status.success() || !o.stdout.is_empty() || !o.stderr.is_empty())
+}
+
+fn report(o: &Output) -> serde_json::Value {
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+#[test]
+fn device_from_mounted_folder() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (mnt, out) = (d.path().join("iphone"), d.path().join("out"));
+    let roll = mnt.join("DCIM/100APPLE");
+    std::fs::create_dir_all(&roll).unwrap();
+    std::fs::create_dir_all(mnt.join("iTunes_Control")).unwrap();
+    std::fs::write(mnt.join("iTunes_Control/db"), b"x").unwrap();
+    make_clip(&roll.join("IMG_0100.MOV"), false);
+    std::fs::write(roll.join("IMG_0100.AAE"), b"<plist/>").unwrap();
+    let args = [
+        "device",
+        "--mount",
+        mnt.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--json",
+        "-",
+    ];
+    let o = ff(&args);
+    let r = report(&o);
+    assert_eq!(r["summary"]["converted"], 1, "{r}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("staged 1 new file"));
+    assert!(out
+        .join(".frameferry/staging/100APPLE/IMG_0100.MOV")
+        .exists());
+    assert!(out.join("100APPLE/IMG_0100.mp4").exists());
+    assert!(roll.join("IMG_0100.MOV").exists(), "device files untouched");
+    let o = ff(&args);
+    let r = report(&o);
+    assert_eq!(r["summary"]["skipped"], 1);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("staged 0 new file"));
+    let o = ff(&[
+        "device",
+        "--mount",
+        "/no/such/mount",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("mount point not found"));
+}
+
+#[test]
+fn cinematic_clip_keeps_main_track() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let clip = src.join("IMG_0200.MOV");
+    // stand-in for a Cinematic clip: a small grey "disparity" track first, then the picture
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=gray:s=160x90:r=30:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=322x240:r=30:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=2",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&clip),
+    );
+    let o = ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let dst = out.join("IMG_0200.mp4");
+    let v = video_stream(&dst);
+    assert_eq!(
+        (v["width"].as_u64(), v["height"].as_u64()),
+        (Some(322), Some(240))
+    );
+    let videos = streams(&dst)["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["codec_type"] == "video")
+        .count();
+    assert_eq!(videos, 1);
+    assert!(has_audio(&dst));
+}
+
+#[test]
+fn dolby_vision_clip_warns() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let clip = src.join("IMG_0300.MOV");
+    // HEVC with a dvh1 sample entry, as iPhone Dolby Vision clips have. ffmpeg's muxer refuses
+    // to write that tag (and cannot synthesize an RPU), so write hvc1 and patch the fourcc.
+    let hevc = d.path().join("hevc.mov");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=30:d=1",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-vf",
+            "setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
+            "-color_trc",
+            "arib-std-b67",
+            "-color_primaries",
+            "bt2020",
+            "-colorspace",
+            "bt2020nc",
+            "-tag:v",
+            "hvc1",
+        ])
+        .arg(&hevc)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !made {
+        eprintln!("skipping: this ffmpeg has no libx265");
+        return;
+    }
+    let mut bytes = std::fs::read(&hevc).unwrap();
+    let stsd = bytes.windows(4).position(|w| w == b"stsd").unwrap();
+    let entry = stsd + bytes[stsd..].windows(4).position(|w| w == b"hvc1").unwrap();
+    bytes[entry..entry + 4].copy_from_slice(b"dvh1");
+    std::fs::write(&clip, bytes).unwrap();
+    assert_eq!(video_stream(&clip)["codec_tag_string"], "dvh1");
+    let r = report(&ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--json",
+        "-",
+    ]));
+    assert_eq!(r["summary"]["converted"], 1);
+    let w = r["files"][0]["warning"].as_str().unwrap_or_default();
+    assert!(
+        w.contains("Dolby Vision") && w.contains("tone-mapped"),
+        "{w}"
+    );
+    let v = video_stream(&out.join("IMG_0300.mp4"));
+    assert_ne!(v["color_transfer"], "arib-std-b67", "tone-mapped to SDR");
+    // original keeps the file as-is, so no warning
+    let r = report(&ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        d.path().join("orig").to_str().unwrap(),
+        "-p",
+        "original",
+        "--json",
+        "-",
+    ]));
+    assert!(r["files"][0]["warning"].is_null());
+}
+
+/// Linux still path: heif-convert (libheif) + exiftool must keep GPS/camera/date tags.
+#[test]
+fn heif_convert_keeps_metadata() {
+    if cfg!(target_os = "macos") {
+        eprintln!("skipping: macOS converts stills with sips");
+        return;
+    }
+    if !has_ffmpeg()
+        || !tool_ok("heif-enc", "--version")
+        || !tool_ok("heif-convert", "--version")
+        || !tool_ok("exiftool", "-ver")
+    {
+        eprintln!("skipping: needs ffmpeg, heif-enc, heif-convert and exiftool");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let jpg = d.path().join("seed.jpg");
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=128x96",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&jpg),
+    );
+    let heic = src.join("IMG_0400.HEIC");
+    let enc = Command::new("heif-enc")
+        .args(["-q", "80", "-o"])
+        .arg(&heic)
+        .arg(&jpg)
+        .output()
+        .unwrap();
+    if !enc.status.success() {
+        let err = String::from_utf8_lossy(&enc.stderr);
+        assert!(err.contains("No HEVC encoder"), "{err}");
+        eprintln!("skipping: heif-enc has no HEVC encoder (install libheif-plugin-x265)");
+        return;
+    }
+    run_ok(
+        Command::new("exiftool")
+            .args([
+                "-q",
+                "-overwrite_original",
+                "-Make=Apple",
+                "-Model=iPhone 17 Pro",
+                "-GPSLatitude=35.5",
+                "-GPSLatitudeRef=N",
+                "-GPSLongitude=80.25",
+                "-GPSLongitudeRef=W",
+                "-DateTimeOriginal=2026:07:04 12:34:56",
+            ])
+            .arg(&heic),
+    );
+    let o = ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new("exiftool")
+        .args([
+            "-j",
+            "-n",
+            "-Make",
+            "-Model",
+            "-GPSLatitude",
+            "-GPSLongitude",
+            "-DateTimeOriginal",
+            "-Orientation",
+        ])
+        .arg(out.join("IMG_0400.jpg"))
+        .output()
+        .unwrap();
+    let t = serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()[0].clone();
+    assert_eq!(t["Make"], "Apple", "{t}");
+    assert_eq!(t["Model"], "iPhone 17 Pro", "{t}");
+    assert!(
+        (t["GPSLatitude"].as_f64().unwrap() - 35.5).abs() < 1e-6,
+        "{t}"
+    );
+    assert!(
+        (t["GPSLongitude"].as_f64().unwrap() + 80.25).abs() < 1e-6,
+        "{t}"
+    );
+    assert_eq!(t["DateTimeOriginal"], "2026:07:04 12:34:56", "{t}");
+    assert!(t["Orientation"].is_null() || t["Orientation"] == 1, "{t}");
+}
+
+/// sips cannot decode ffmpeg's YCbCr/PackBits TIFFs; the ffmpeg fallback must take over.
+#[test]
+fn unusual_tiff_still_converts() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=64x48",
+                "-frames:v",
+                "1",
+            ])
+            .arg(src.join("SCAN_0001.TIF")),
+    );
+    let r = report(&ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--json",
+        "-",
+    ]));
+    assert_eq!(r["summary"]["failed"], 0, "{r}");
+    assert_eq!(video_stream(&out.join("SCAN_0001.jpg"))["width"], 64);
+}
+
+/// A clip exported with the wrong extension (seen with drag-and-drop) must still be a video.
+#[test]
+fn misnamed_video_is_converted_as_video() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let mov = d.path().join("seed.mov");
+    make_clip(&mov, false);
+    std::fs::copy(&mov, src.join("IMG_0009.JPG")).unwrap();
+    let r = report(&ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--json",
+        "-",
+    ]));
+    assert_eq!(r["files"][0]["kind"], "video", "{r}");
+    assert!(has_audio(&out.join("IMG_0009.mp4")));
+}
+
+/// Sprint 2 acceptance: a 500-item library converts with no failures and re-runs fully incremental.
+#[test]
+#[ignore = "slow; run with: cargo test --release --test cli -- --ignored"]
+fn stress_500_item_library() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    let seeds = d.path().join("seeds");
+    std::fs::create_dir_all(&seeds).unwrap();
+    for (name, input) in [
+        ("s.jpg", "testsrc2=s=64x48"),
+        ("s.png", "color=red:s=64x48"),
+        ("s.tif", "color=blue:s=64x48"),
+    ] {
+        run_ok(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", input, "-frames:v", "1"])
+                .arg(seeds.join(name)),
+        );
+    }
+    make_clip(&seeds.join("s.mov"), false);
+    // 500 items over five camera-roll folders: 200 JPEG, 100 PNG, 50 TIFF, 150 MOV
+    // (50 of the clips pair with a JPEG as Live Photos).
+    let mut n = 0;
+    let mut add = |seed: &str, ext: &str, stem: usize| {
+        let dir = src.join(format!("{}APPLE", 100 + stem / 100));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join(format!("IMG_{stem:04}.{ext}"));
+        std::fs::copy(seeds.join(seed), &dst).unwrap();
+        n += 1;
+    };
+    for i in 0..200 {
+        add("s.jpg", "JPG", i);
+    }
+    for i in 0..50 {
+        add("s.mov", "MOV", i); // Live Photo motion clips
+    }
+    for i in 200..300 {
+        add("s.png", "PNG", i);
+    }
+    for i in 300..350 {
+        add("s.tif", "TIF", i);
+    }
+    for i in 350..450 {
+        add("s.mov", "MOV", i);
+    }
+    assert_eq!(n, 500);
+    let args = [
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--json",
+        "-",
+    ];
+    let t = std::time::Instant::now();
+    let r = report(&ff(&args));
+    eprintln!("500 items in {:.1}s", t.elapsed().as_secs_f64());
+    assert_eq!(r["summary"]["failed"], 0, "{}", r["files"]);
+    assert_eq!(r["summary"]["converted"], 500);
+    let r = report(&ff(&args));
+    assert_eq!(r["summary"]["skipped"], 500);
+    assert_eq!(r["summary"]["converted"], 0);
 }

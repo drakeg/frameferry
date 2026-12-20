@@ -43,9 +43,18 @@ Batch 1 (PR `feat/sprint-2`, stacked on the desktop-app PR):
 - [x] Terminal progress bar (`--no-progress` fallback) and `--json PATH|-` per-file report with timings, errors and warnings
 - [x] macOS `FrameFerry.app` bundle + icon (`packaging/macos/build-app.sh`, ad-hoc signed), Linux `.desktop` entry + user install script; app opens files passed on the command line
 - [x] Tests: slo-mo rates/audio, JSON report (incl. a failing file and a skipped re-run), GPS/Make/date surviving JPEG→TIFF and MOV→ProRes; CI validates the .desktop file and builds the .app
-- [ ] Real-device runs on iPhone + iPad (macOS and Linux), Dolby Vision / Cinematic fixtures, 500-item library run
+- [ ] Real-device runs on iPhone + iPad (macOS and Linux)
 
-**Acceptance:** documented real-device runs on both OSes; slo-mo keeps its high frame rate; no failed files on a 500-item library.
+Batch 2 (PR `feat/sprint-2-batch-2`):
+
+- [x] `ifuse` source: `device --via auto|gphoto2|ifuse` and `--mount PATH`; incremental DCIM copy that keeps `100APPLE/...` folders and never writes to the device; `doctor` reports ifuse/libimobiledevice
+- [x] Dolby Vision: detected from the `dvh1`/`dvhe` tag or DOVI record (profile reported); per-file warning that only the base layer survives re-encoding; `original` keeps it untouched
+- [x] Cinematic: the main (largest) picture track is mapped, not the disparity track; synthetic ffprobe fixtures for both clip types (`tests/fixtures/`)
+- [x] Linux heif-convert path: end-to-end test that GPS/Make/Model/date survive HEIC→JPEG via heif-convert + exiftool (runs on Ubuntu CI and in Docker; skipped on macOS where sips is used)
+- [x] 500-item library stress test (JPEG/PNG/TIFF/MOV incl. Live Photo pairs): 0 failures, fully incremental re-run; runs in CI
+- [x] Fixes found by the new tests: sips cannot decode some TIFFs (YCbCr/PackBits) → ffmpeg fallback; ffmpeg builds without `zscale` (Homebrew ffmpeg 8+) failed every HDR clip → swscale tone-mapping fallback; test HDR clips were silently SDR on ffmpeg 9 → fixed and asserted; photo/video now decided by contents first (a drag-and-dropped video was queued as a photo)
+
+**Acceptance:** documented real-device runs on both OSes; slo-mo keeps its high frame rate; no failed files on a 500-item library (synthetic library: met).
 
 ## Sprint 3 — Distribution + GUI
 

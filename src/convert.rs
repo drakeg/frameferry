@@ -18,6 +18,30 @@ use std::time::Instant;
 const COPY_IMAGE_EXTS: &[&str] = &["dng", "gif"];
 const TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
                        tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
+/// Fallback for ffmpeg builds without zscale (e.g. Homebrew ffmpeg 8+): swscale's own color management.
+const TONEMAP_SWS: &str =
+    "scale=out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709:out_range=tv";
+
+/// The HDR->SDR filter chain this ffmpeg can run: zscale+tonemap when built in, else swscale.
+pub fn tonemap_filter() -> &'static str {
+    static FILTER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| {
+        let says = |args: &[&str], needle: &str| {
+            Command::new("ffmpeg")
+                .args(args)
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(needle))
+        };
+        if says(&["-hide_banner", "-filters"], " zscale ") {
+            TONEMAP
+        } else if says(&["-hide_banner", "-h", "filter=scale"], "out_transfer") {
+            TONEMAP_SWS
+        } else {
+            TONEMAP
+        }
+    })
+}
+
 const MANIFEST: &str = ".frameferry/manifest.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +297,7 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     let (fps, stretch) = output_rate(info, opts.slomo);
     let mut filters: Vec<String> = vec![];
     if info.hdr && !opts.keep_hdr {
-        filters.push(TONEMAP.into());
+        filters.push(tonemap_filter().into());
     }
     if let Some(f) = stretch {
         filters.push(format!("setpts={f:.6}*PTS"));
@@ -282,7 +306,7 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(src);
-    cmd.args(["-map", "0:v:0"]);
+    cmd.args(["-map", &format!("0:{}", info.index)]);
     if stretch.is_none() {
         cmd.args(["-map", "0:a:0?"]);
     }
@@ -302,6 +326,25 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     cmd.args(["-f", if p.video_ext == ".mp4" { "mp4" } else { "mov" }])
         .arg(tmp);
     cmd
+}
+
+/// Why a Dolby Vision clip looks different after re-encoding: ffmpeg keeps the base layer only.
+pub fn dolby_vision_note(info: &VideoInfo, keep_hdr: bool) -> String {
+    let profile = info
+        .dv_profile
+        .map(|p| format!(" (profile {p})"))
+        .unwrap_or_default();
+    let base = if !info.hdr {
+        "converted as-is"
+    } else if keep_hdr {
+        "kept as HDR"
+    } else {
+        "tone-mapped to SDR"
+    };
+    format!(
+        "Dolby Vision{profile} metadata is not carried into re-encoded video; the base layer was {base} \
+         (use -p original to keep Dolby Vision)"
+    )
 }
 
 /// Pick the best still converter: `sips` on macOS, `heif-convert` for HEIC on Linux, else ffmpeg.
@@ -326,6 +369,11 @@ pub fn image_command(src: &Path, tmp: &Path, target_ext: &str) -> Command {
         cmd.args(["-q", "95"]).arg(src).arg(tmp);
         return cmd;
     }
+    ffmpeg_image_command(src, tmp, target_ext)
+}
+
+/// ffmpeg still conversion: the fallback when sips cannot decode a file.
+pub fn ffmpeg_image_command(src: &Path, tmp: &Path, target_ext: &str) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(src);
@@ -343,7 +391,13 @@ fn run_tool(mut cmd: Command) -> Result<()> {
         .with_context(|| format!("{name} not found (run `frameferry doctor`)"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{name}: {}", err.lines().last().unwrap_or("failed"));
+        // sips ends with a "Try 'sips --help'" hint; report the line before it
+        let line = err
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty() && !l.contains("--help"))
+            .unwrap_or("failed");
+        bail!("{name}: {line}");
     }
     Ok(())
 }
@@ -400,19 +454,37 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool) -> Result<Option<String>> 
         .unwrap_or_default();
     let tmp = parent.join(format!(".{stem}.part{ext}"));
     let result = (|| {
+        let mut notes: Vec<String> = vec![];
         match job.kind {
             Kind::Copy => {
                 std::fs::copy(&job.src, &tmp)?;
             }
-            Kind::Image => run_tool(image_command(&job.src, &tmp, &ext))?,
-            Kind::Video => run_tool(video_command(&job.src, &tmp, &probe(&job.src)?, opts))?,
+            Kind::Image => {
+                let cmd = image_command(&job.src, &tmp, &ext);
+                let via_sips = cmd.get_program() == "sips";
+                if let Err(e) = run_tool(cmd) {
+                    // sips cannot read every TIFF/PNG variant (e.g. YCbCr TIFFs); ffmpeg can
+                    if !via_sips {
+                        return Err(e);
+                    }
+                    run_tool(ffmpeg_image_command(&job.src, &tmp, &ext))
+                        .map_err(|f| anyhow::anyhow!("{e:#}; ffmpeg fallback: {f:#}"))?;
+                }
+            }
+            Kind::Video => {
+                let info = probe(&job.src)?;
+                if info.dolby_vision {
+                    notes.push(dolby_vision_note(&info, opts.keep_hdr));
+                }
+                run_tool(video_command(&job.src, &tmp, &info, opts))?
+            }
         }
-        let warning = (job.kind != Kind::Copy && opts.metadata && exiftool)
-            .then(|| copy_metadata(&job.src, &tmp))
-            .flatten();
+        if job.kind != Kind::Copy && opts.metadata && exiftool {
+            notes.extend(copy_metadata(&job.src, &tmp));
+        }
         copy_times(&job.src, &tmp)?;
         std::fs::rename(&tmp, &job.dst)?;
-        Ok(warning)
+        Ok((!notes.is_empty()).then(|| notes.join("; ")))
     })();
     let _ = std::fs::remove_file(&tmp);
     result
@@ -644,7 +716,7 @@ mod tests {
         ));
         let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
         assert!(
-            vf.contains("tonemap")
+            vf.starts_with(tonemap_filter())
                 && a.contains(&"cfr".into())
                 && a.iter().any(|x| x.contains("faststart"))
         );
@@ -655,7 +727,7 @@ mod tests {
             &info,
             &o,
         ));
-        assert!(!a.iter().any(|x| x.contains("tonemap")) && a.contains(&"bt2020".into()));
+        assert!(!a.iter().any(|x| x.contains(tonemap_filter())) && a.contains(&"bt2020".into()));
     }
 
     #[test]

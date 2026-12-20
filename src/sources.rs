@@ -26,7 +26,17 @@ pub fn is_video(p: &Path) -> bool {
     VIDEO_EXTS.contains(&ext_of(p).as_str())
 }
 
-/// Photo or video, decided by extension and, when that is missing or unknown, by file contents.
+/// True for files inside a Photos library bundle (previews/derivatives, never a drag's real source).
+pub fn inside_photos_library(p: &Path) -> bool {
+    p.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.to_ascii_lowercase().ends_with(".photoslibrary"))
+    })
+}
+
+/// Photo or video. File contents win; the extension is the fallback, because Photos/AirDrop
+/// exports and renamed files can carry a wrong (or no) extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Photo,
@@ -34,17 +44,20 @@ pub enum MediaKind {
 }
 
 pub fn media_kind(p: &Path) -> Option<MediaKind> {
-    if is_image(p) {
-        return Some(MediaKind::Photo);
-    }
-    if is_video(p) {
-        return Some(MediaKind::Video);
-    }
     let mut head = [0u8; 16];
     let n = std::fs::File::open(p)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
-        .ok()?;
-    sniff(&head[..n])
+        .unwrap_or(0);
+    if let Some(kind) = sniff(&head[..n]) {
+        return Some(kind);
+    }
+    if is_image(p) {
+        Some(MediaKind::Photo)
+    } else if is_video(p) {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
 }
 
 /// Identify common Apple/camera formats from their first bytes.
@@ -64,6 +77,15 @@ pub fn sniff(b: &[u8]) -> Option<MediaKind> {
             b"AVI " => Some(Video),
             _ => None,
         };
+    }
+    // older QuickTime files open with a movie atom instead of ftyp
+    if b.len() >= 8
+        && matches!(
+            &b[4..8],
+            b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"
+        )
+    {
+        return Some(Video);
     }
     if b.len() >= 12 && &b[4..8] == b"ftyp" {
         return Some(match &b[8..12] {
@@ -182,6 +204,152 @@ pub fn pull_from_device(staging: &Path, dry_run: bool) -> Result<PathBuf> {
     Ok(staging.into())
 }
 
+/// How `device` reaches an iPhone/iPad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Via {
+    /// ifuse when it is installed and sees a device, else gphoto2
+    #[default]
+    Auto,
+    /// PTP camera import (photos and videos in the camera roll)
+    Gphoto2,
+    /// Mount the device as a folder with libimobiledevice's ifuse
+    Ifuse,
+}
+
+/// UDIDs of iPhones/iPads visible to libimobiledevice (`idevice_id -l`).
+pub fn detect_ifuse_devices() -> Vec<String> {
+    if !which("idevice_id") {
+        return vec![];
+    }
+    Command::new("idevice_id")
+        .arg("-l")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn resolve_via(via: Via) -> Via {
+    match via {
+        Via::Auto if which("ifuse") && !detect_ifuse_devices().is_empty() => Via::Ifuse,
+        Via::Auto => Via::Gphoto2,
+        v => v,
+    }
+}
+
+/// Copy media from a mounted iPhone/iPad (its DCIM folder, or `mount` itself when there is none)
+/// into `staging`, keeping the `100APPLE/...` layout. Files already staged at the same size are
+/// skipped. Returns (copied, skipped). The mount is only read.
+pub fn copy_dcim(mount: &Path, staging: &Path) -> Result<(usize, usize)> {
+    let dcim = mount.join("DCIM");
+    let root = if dcim.is_dir() {
+        dcim
+    } else {
+        mount.to_path_buf()
+    };
+    let (mut copied, mut skipped) = (0, 0);
+    for src in scan_folder(&root) {
+        let dst = staging.join(src.strip_prefix(&root)?);
+        let meta = std::fs::metadata(&src)?;
+        if std::fs::metadata(&dst).is_ok_and(|d| d.len() == meta.len()) {
+            skipped += 1;
+            continue;
+        }
+        std::fs::create_dir_all(dst.parent().context("bad staging path")?)?;
+        let name = dst.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = dst.with_file_name(format!(".{name}.part"));
+        std::fs::copy(&src, &tmp).with_context(|| format!("copying {}", src.display()))?;
+        if let Ok(m) = meta.modified() {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| f.set_modified(m));
+        }
+        std::fs::rename(&tmp, &dst)?;
+        copied += 1;
+    }
+    Ok((copied, skipped))
+}
+
+fn unmount(mnt: &Path) {
+    let status = if cfg!(target_os = "linux") && which("fusermount") {
+        Command::new("fusermount").arg("-u").arg(mnt).status()
+    } else {
+        Command::new("umount").arg(mnt).status()
+    };
+    if status.is_ok_and(|s| s.success()) {
+        let _ = std::fs::remove_dir(mnt);
+    } else {
+        eprintln!(
+            "warning: could not unmount {0}; run: umount {0}",
+            mnt.display()
+        );
+    }
+}
+
+/// Copy the camera roll off an unlocked, trusted iPhone/iPad mounted with ifuse, then unmount.
+/// With `mount`, read an already-mounted folder and leave it mounted.
+pub fn pull_via_ifuse(staging: &Path, mount: Option<&Path>, dry_run: bool) -> Result<PathBuf> {
+    let report = |(copied, skipped): (usize, usize)| {
+        eprintln!("staged {copied} new file(s) from the device ({skipped} already staged)");
+    };
+    if let Some(m) = mount {
+        if !m.is_dir() {
+            bail!("mount point not found: {}", m.display());
+        }
+        if dry_run {
+            println!(
+                "would copy media from {} to {}",
+                m.display(),
+                staging.display()
+            );
+            return Ok(staging.into());
+        }
+        std::fs::create_dir_all(staging)?;
+        report(copy_dcim(m, staging)?);
+        return Ok(staging.into());
+    }
+    if !which("ifuse") {
+        bail!(
+            "ifuse not found; install it (Linux: sudo apt install ifuse libimobiledevice-utils; \
+             macOS: install macFUSE, then brew install gromgit/fuse/ifuse-mac) or use --via gphoto2"
+        );
+    }
+    if detect_ifuse_devices().is_empty() {
+        bail!("no iPhone/iPad seen by libimobiledevice: connect by USB, unlock it and tap 'Trust' (or use --via gphoto2)");
+    }
+    let mnt = staging.parent().unwrap_or(staging).join("ifuse-mount");
+    let mut cmd = Command::new("ifuse");
+    cmd.arg(&mnt);
+    if dry_run {
+        println!("would run: {}", show(&cmd));
+        println!(
+            "would copy {}/DCIM to {} and unmount",
+            mnt.display(),
+            staging.display()
+        );
+        return Ok(staging.into());
+    }
+    std::fs::create_dir_all(&mnt)?;
+    std::fs::create_dir_all(staging)?;
+    if !cmd.status().context("running ifuse")?.success() {
+        let _ = std::fs::remove_dir(&mnt);
+        bail!(
+            "ifuse could not mount the device; keep it unlocked and retry (or use --via gphoto2)"
+        );
+    }
+    let copied = copy_dcim(&mnt, staging);
+    unmount(&mnt);
+    report(copied?);
+    Ok(staging.into())
+}
+
 pub struct PhotosQuery<'a> {
     pub albums: &'a [String],
     pub since: Option<&'a str>,
@@ -225,6 +393,17 @@ pub fn export_photos_library(staging: &Path, q: &PhotosQuery, dry_run: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn photos_library_paths_are_detected() {
+        use std::path::Path;
+        assert!(super::inside_photos_library(Path::new(
+            "/Users/g/Pictures/Photos Library.photoslibrary/resources/derivatives/A/abc_1_105_c.jpeg"
+        )));
+        assert!(!super::inside_photos_library(Path::new(
+            "/Users/g/Desktop/IMG_0001.MOV"
+        )));
+    }
+
     use super::*;
 
     fn names(v: &[PathBuf]) -> Vec<String> {
@@ -244,6 +423,18 @@ mod tests {
         let f = d.path().join("export_noext");
         std::fs::write(&f, b"\0\0\0\x18ftypmp42\0\0").unwrap();
         assert_eq!(media_kind(&f), Some(Video));
+        // contents beat a wrong extension, both ways
+        let clip = d.path().join("IMG_0007.JPG");
+        std::fs::write(&clip, b"\0\0\0\x14ftypqt  \0\0").unwrap();
+        assert_eq!(media_kind(&clip), Some(Video));
+        let still = d.path().join("IMG_0008.MOV");
+        std::fs::write(&still, [0xFF, 0xD8, 0xFF, 0xE1]).unwrap();
+        assert_eq!(media_kind(&still), Some(Photo));
+        let old_qt = d.path().join("clip");
+        std::fs::write(&old_qt, b"\0\0\0\x08wide\0\0").unwrap();
+        assert_eq!(media_kind(&old_qt), Some(Video));
+        // unreadable/missing file: extension decides
+        assert_eq!(media_kind(Path::new("/no/such/IMG.HEIC")), Some(Photo));
     }
 
     #[test]
@@ -270,5 +461,39 @@ mod tests {
             names(&filter_live_photos(files, "video")),
             ["IMG_1.MOV", "IMG_2.MOV"]
         );
+    }
+
+    #[test]
+    fn copy_dcim_is_incremental_and_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let (mnt, staging) = (d.path().join("iphone"), d.path().join("staging"));
+        for (f, body) in [
+            ("DCIM/100APPLE/IMG_0001.HEIC", "a"),
+            ("DCIM/100APPLE/IMG_0001.MOV", "bb"),
+            ("DCIM/101APPLE/IMG_0002.MOV", "ccc"),
+            ("DCIM/100APPLE/IMG_0001.AAE", "x"),
+            ("iTunes_Control/iTunes/db", "x"),
+        ] {
+            let p = mnt.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        assert_eq!(copy_dcim(&mnt, &staging).unwrap(), (3, 0));
+        assert_eq!(
+            std::fs::read_to_string(staging.join("101APPLE/IMG_0002.MOV")).unwrap(),
+            "ccc"
+        );
+        assert!(!staging.join("100APPLE/IMG_0001.AAE").exists());
+        assert_eq!(copy_dcim(&mnt, &staging).unwrap(), (0, 3));
+        // a changed (here: grown) file is copied again
+        std::fs::write(mnt.join("DCIM/100APPLE/IMG_0001.MOV"), "bbbb").unwrap();
+        assert_eq!(copy_dcim(&mnt, &staging).unwrap(), (1, 2));
+        assert_eq!(
+            std::fs::read_dir(mnt.join("DCIM/100APPLE"))
+                .unwrap()
+                .count(),
+            3
+        );
+        assert_eq!(resolve_via(Via::Gphoto2), Via::Gphoto2);
     }
 }
