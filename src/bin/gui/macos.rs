@@ -59,36 +59,47 @@ extern "C-unwind" fn perform_drag(_this: &AnyObject, _sel: Sel, sender: &AnyObje
     HOVER.store(false, Ordering::Relaxed);
     let pasteboard: Retained<NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
 
-    // Plain files (Finder, or apps that export before dragging).
+    // File promises first. Photos also puts file URLs on the pasteboard, but for a video those
+    // point at a JPEG preview inside the library, so using them turned every video into a still.
+    if receive_promises(&pasteboard) {
+        return Bool::YES;
+    }
+
+    // Plain files (Finder, file managers, apps that export before dragging).
     let url_class: &AnyClass = NSURL::class();
     let classes = NSArray::from_slice(&[url_class]);
     let mut got_files = false;
     if let Some(objects) = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) } {
         for obj in objects.iter() {
             if let Some(path) = obj.downcast_ref::<NSURL>().and_then(|u| u.to_file_path()) {
-                push(path);
-                got_files = true;
+                if !frameferry::sources::inside_photos_library(&path) {
+                    push(path);
+                    got_files = true;
+                }
             }
         }
     }
-    if got_files {
-        return Bool::YES;
-    }
+    Bool::new(got_files)
+}
 
-    // File promises (Photos): ask the source app to write the originals into a temp folder.
+/// Ask the source app (Photos) to write the originals into a temp folder. False if none offered.
+fn receive_promises(pasteboard: &NSPasteboard) -> bool {
     let receiver_class: &AnyClass = NSFilePromiseReceiver::class();
     let classes = NSArray::from_slice(&[receiver_class]);
     let Some(objects) = (unsafe { pasteboard.readObjectsForClasses_options(&classes, None) })
     else {
-        return Bool::NO;
+        return false;
     };
+    if objects.is_empty() {
+        return false;
+    }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f").to_string();
     let dest = std::env::temp_dir().join("frameferry-drops").join(stamp);
     if std::fs::create_dir_all(&dest).is_err() {
-        return Bool::NO;
+        return false;
     }
     let Some(dest_url) = NSURL::from_directory_path(&dest) else {
-        return Bool::NO;
+        return false;
     };
     let queue = NSOperationQueue::new();
     let reader = RcBlock::new(|url: NonNull<NSURL>, error: *mut NSError| {
@@ -112,7 +123,7 @@ extern "C-unwind" fn perform_drag(_this: &AnyObject, _sel: Sel, sender: &AnyObje
             any = true;
         }
     }
-    Bool::new(any)
+    any
 }
 
 /// Make the app window's content view accept Photos file promises and file URLs.

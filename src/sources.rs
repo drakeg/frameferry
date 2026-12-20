@@ -26,6 +26,15 @@ pub fn is_video(p: &Path) -> bool {
     VIDEO_EXTS.contains(&ext_of(p).as_str())
 }
 
+/// True for files inside a Photos library bundle (previews/derivatives, never a drag's real source).
+pub fn inside_photos_library(p: &Path) -> bool {
+    p.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.to_ascii_lowercase().ends_with(".photoslibrary"))
+    })
+}
+
 /// Photo or video. File contents win; the extension is the fallback, because Photos/AirDrop
 /// exports and renamed files can carry a wrong (or no) extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,6 +393,17 @@ pub fn export_photos_library(staging: &Path, q: &PhotosQuery, dry_run: bool) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn photos_library_paths_are_detected() {
+        use std::path::Path;
+        assert!(super::inside_photos_library(Path::new(
+            "/Users/g/Pictures/Photos Library.photoslibrary/resources/derivatives/A/abc_1_105_c.jpeg"
+        )));
+        assert!(!super::inside_photos_library(Path::new(
+            "/Users/g/Desktop/IMG_0001.MOV"
+        )));
+    }
+
     use super::*;
 
     fn names(v: &[PathBuf]) -> Vec<String> {

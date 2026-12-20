@@ -669,12 +669,18 @@ fn heif_convert_keeps_metadata() {
             .arg(&jpg),
     );
     let heic = src.join("IMG_0400.HEIC");
-    run_ok(
-        Command::new("heif-enc")
-            .args(["-q", "80", "-o"])
-            .arg(&heic)
-            .arg(&jpg),
-    );
+    let enc = Command::new("heif-enc")
+        .args(["-q", "80", "-o"])
+        .arg(&heic)
+        .arg(&jpg)
+        .output()
+        .unwrap();
+    if !enc.status.success() {
+        let err = String::from_utf8_lossy(&enc.stderr);
+        assert!(err.contains("No HEVC encoder"), "{err}");
+        eprintln!("skipping: heif-enc has no HEVC encoder (install libheif-plugin-x265)");
+        return;
+    }
     run_ok(
         Command::new("exiftool")
             .args([
