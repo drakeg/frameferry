@@ -47,3 +47,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker compose run --rm test
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: shellcheck packaging/macos/*.sh packaging/homebrew/render.sh packaging/linux/install.sh scripts/*.sh
+      - name: Render Homebrew formula + cask from dummy archives
+        run: |
+          mkdir -p d t
+          for f in frameferry-0.0.0-macos-universal.tar.gz frameferry-0.0.0-linux-x86_64.tar.gz \
+                   frameferry-0.0.0-linux-aarch64.tar.gz FrameFerry-0.0.0-macos.zip; do echo x > "d/$f"; done
+          sed -i 's/shasum -a 256/sha256sum/' packaging/homebrew/render.sh
+          packaging/homebrew/render.sh 0.0.0 d t
+          ruby -c t/Formula/frameferry.rb && ruby -c t/Casks/frameferry.rb

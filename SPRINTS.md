@@ -43,7 +43,7 @@ Batch 1 (PR `feat/sprint-2`, stacked on the desktop-app PR):
 - [x] Terminal progress bar (`--no-progress` fallback) and `--json PATH|-` per-file report with timings, errors and warnings
 - [x] macOS `FrameFerry.app` bundle + icon (`packaging/macos/build-app.sh`, ad-hoc signed), Linux `.desktop` entry + user install script; app opens files passed on the command line
 - [x] Tests: slo-mo rates/audio, JSON report (incl. a failing file and a skipped re-run), GPS/Make/date surviving JPEG→TIFF and MOV→ProRes; CI validates the .desktop file and builds the .app
-- [ ] Real-device runs on iPhone + iPad (macOS and Linux)
+- [ ] Real-device runs on iPhone + iPad (macOS and Linux) — run `scripts/device-smoke.sh` with the device plugged in; reports land in `device-runs/`
 
 Batch 2 (PR `feat/sprint-2-batch-2`):
 
@@ -53,6 +53,8 @@ Batch 2 (PR `feat/sprint-2-batch-2`):
 - [x] Linux heif-convert path: end-to-end test that GPS/Make/Model/date survive HEIC→JPEG via heif-convert + exiftool (runs on Ubuntu CI and in Docker; skipped on macOS where sips is used)
 - [x] 500-item library stress test (JPEG/PNG/TIFF/MOV incl. Live Photo pairs): 0 failures, fully incremental re-run; runs in CI
 - [x] Fixes found by the new tests: sips cannot decode some TIFFs (YCbCr/PackBits) → ffmpeg fallback; ffmpeg builds without `zscale` (Homebrew ffmpeg 8+) failed every HDR clip → swscale tone-mapping fallback; test HDR clips were silently SDR on ffmpeg 9 → fixed and asserted; photo/video now decided by contents first (a drag-and-dropped video was queued as a photo)
+- [x] Drag from Photos: file promises are taken before file URLs and Photos-library paths are ignored — Photos also offers a URL to a JPEG preview, which is why dropped videos kept coming out as JPEGs
+- [x] CI: libheif x265/libde265 plugins on Ubuntu + Docker (heif-enc/heif-convert had no HEVC codec)
 
 **Acceptance:** documented real-device runs on both OSes; slo-mo keeps its high frame rate; no failed files on a 500-item library (synthetic library: met).
 
@@ -61,3 +63,14 @@ Batch 2 (PR `feat/sprint-2-batch-2`):
 **Goal:** Homebrew tap (and cask for `FrameFerry.app`), notarization, prebuilt release binaries (macOS universal, Linux x86_64/arm64), crates.io, AppImage/Flatpak, and a simple drag-and-drop GUI (or Claude artifact front-end) on top of the CLI.
 
 **Acceptance:** one-command install on both OSes; GUI converts a folder with any preset.
+
+Batch 1 (PR `feat/sprint-3`, stacked on `feat/sprint-2-batch-2`):
+
+- [x] `release.yml` on `v*` tags: Linux x86_64 + aarch64 tarballs (CLI + app + .desktop), x86_64 AppImage, macOS universal (lipo) CLI tarball + `FrameFerry.app` zip, SHA256SUMS, GitHub release
+- [x] Notarization: `build-app.sh` takes `BIN_DIR` and `SIGN_ID` (hardened runtime, timestamp); `notarize.sh` submits with notarytool, staples and verifies; skipped with a warning when the Developer ID secrets are missing
+- [x] Homebrew: `packaging/homebrew/render.sh` writes `Formula/frameferry.rb` (CLI, macOS + Linux) and `Casks/frameferry.rb` (app + CLI shim); the release pushes them to `drakeg/homebrew-tap` when `HOMEBREW_TAP_TOKEN` is set
+- [x] crates.io publish when `CARGO_REGISTRY_TOKEN` is set
+- [x] CI: shellcheck on all scripts; formula/cask render + Ruby syntax check
+- [ ] Create `drakeg/homebrew-tap` and add secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`, `HOMEBREW_TAP_TOKEN`, `CARGO_REGISTRY_TOKEN`
+- [ ] Tag `v0.2.0` and verify `brew install drakeg/tap/frameferry` and `brew install --cask drakeg/tap/frameferry`
+- [ ] Flatpak manifest (AppImage covers Linux one-file install for now)

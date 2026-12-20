@@ -17,8 +17,8 @@
 | P1 | 500-item library run with no failures | Sprint 2 | Implemented (synthetic stress test in CI) |
 | P2 | Proxy generation (low-res edit proxies alongside masters) | Future | Backlog |
 | P2 | Hardware encoders (VideoToolbox, VAAPI/NVENC) for faster H.264/HEVC | Future | Backlog |
-| P2 | Homebrew tap, release binaries via GitHub Actions, crates.io, AppImage/Flatpak | Sprint 3 | Planned |
-| P2 | GUI front-end | Sprint 3 | Planned |
+| P2 | Homebrew tap, release binaries via GitHub Actions, crates.io, AppImage/Flatpak | Sprint 3 | Implemented except Flatpak; needs secrets + tap repo |
+| P2 | GUI front-end | Sprint 3 | Done (desktop app, Sprint 1–2) |
 | P2 | Editor-specific presets (e.g. Filmora/CapCut 4K60 caps, vertical Shorts) | Future | Backlog |
 
 Prioritization: P0 blocks a usable MVP; P1 improves reliability; P2 optional enhancements. A backlog entry is not evidence that the work is done.
