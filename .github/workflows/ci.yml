@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install ffmpeg
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then brew install ffmpeg exiftool; else sudo apt-get update && sudo apt-get install -y ffmpeg libimage-exiftool-perl libheif-examples libheif-plugin-x265 desktop-file-utils libgtk-3-dev libxkbcommon-dev; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then brew install ffmpeg exiftool; else sudo apt-get update && sudo apt-get install -y ffmpeg libimage-exiftool-perl libheif-examples libheif-plugin-x265 libheif-plugin-libde265 desktop-file-utils libgtk-3-dev libxkbcommon-dev; fi
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
