@@ -48,7 +48,7 @@ brew install ffmpeg gphoto2 && pipx install osxphotos
 cargo install --git https://github.com/drakeg/frameferry   # installs frameferry and frameferry-gui
 
 # Debian/Ubuntu
-sudo apt install ffmpeg gphoto2 libheif-examples libgtk-3-dev   # GTK only needed to build the desktop app
+sudo apt install ffmpeg gphoto2 libheif-examples libheif-plugin-libde265 libgtk-3-dev   # GTK only needed to build the desktop app
 cargo install --git https://github.com/drakeg/frameferry
 
 frameferry doctor   # checks ffmpeg, HEIC support, gphoto2, osxphotos and connected devices
