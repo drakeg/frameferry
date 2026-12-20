@@ -4,7 +4,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY tests ./tests
-RUN cargo build --release --locked
+RUN cargo build --release --locked --no-default-features --bin frameferry
 
 FROM debian:stable-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg gphoto2 libheif-examples \
