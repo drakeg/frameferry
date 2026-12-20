@@ -27,6 +27,16 @@ frameferry-gui
 
 Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), or click **Choose photos or videos…** (on macOS the picker's sidebar includes your Photos library). Each item is detected as a photo or video by its contents, shown with the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
 
+### App bundle (macOS) and menu entry (Linux)
+
+```bash
+packaging/macos/build-app.sh      # -> dist/FrameFerry.app (drag it to /Applications); CLI inside at Contents/Resources/bin/frameferry
+packaging/linux/install.sh        # binaries to ~/.local/bin, FrameFerry in the app menu, "Open with FrameFerry" for photos/videos
+packaging/linux/install.sh --uninstall
+```
+
+The macOS bundle is ad-hoc signed, not notarized: the first time, right-click it and choose **Open**. The icon comes from `assets/icon.png` (regenerate with `packaging/icon/make-icon.sh`).
+
 ## Install
 
 A single Rust binary that drives `ffmpeg` (and `gphoto2` / `osxphotos` for device and Photos import).
@@ -59,6 +69,10 @@ frameferry presets   # list presets
 ```
 
 Add `--dry-run` to preview, `-j 4` for more parallel work, `--force` to redo files.
+
+- **Progress and reports:** a progress bar shows on the terminal (`--no-progress` for one line per file). `--json report.json` writes every file's source, destination, status, error/warning and time; `--json -` prints it to stdout.
+- **Slo-mo (120/240 fps):** `--slomo keep` (default) keeps the high frame rate so your editor can slow it down; `--slomo slow` bakes in slow motion at 30 fps (every frame kept, audio dropped); `--slomo realtime` plays at normal speed capped at 60 fps.
+- **Metadata:** dates, GPS and camera tags are carried over by ffmpeg/sips, then copied again with [exiftool](https://exiftool.org) when it is installed (`brew install exiftool` / `sudo apt install libimage-exiftool-perl`), so locations survive HEIC→JPEG/TIFF and MOV→MP4/ProRes. Orientation is left to the converter. `--no-metadata` skips the exiftool step.
 
 **iPhone tip:** for full-quality originals, set *Settings → Photos → Transfer to Mac or PC → Keep Originals*.
 

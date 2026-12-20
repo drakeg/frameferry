@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FrameFerry
+GenericName=Media Converter
+Comment=Convert iPhone/iPad photos and videos into editor-friendly files
+Exec=frameferry-gui %F
+Icon=frameferry
+Terminal=false
+Categories=AudioVideo;Video;Graphics;Photography;
+Keywords=iPhone;HEIC;HEVC;ffmpeg;convert;video;photo;
+MimeType=image/heic;image/heif;image/jpeg;image/png;image/tiff;image/webp;video/quicktime;video/mp4;video/x-m4v;inode/directory;
+StartupWMClass=frameferry-gui

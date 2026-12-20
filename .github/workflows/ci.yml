@@ -27,11 +27,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install ffmpeg
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then brew install ffmpeg; else sudo apt-get update && sudo apt-get install -y ffmpeg libgtk-3-dev libxkbcommon-dev; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then brew install ffmpeg exiftool; else sudo apt-get update && sudo apt-get install -y ffmpeg libimage-exiftool-perl desktop-file-utils libgtk-3-dev libxkbcommon-dev; fi
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo clippy --no-default-features --all-targets -- -D warnings
       - run: cargo run -q -- doctor || true
+      - name: Package (macOS .app)
+        if: runner.os == 'macOS'
+        run: PROFILE=debug bash packaging/macos/build-app.sh && codesign -v dist/FrameFerry.app && dist/FrameFerry.app/Contents/Resources/bin/frameferry --version
+      - name: Validate Linux .desktop file
+        if: runner.os == 'Linux'
+        run: desktop-file-validate packaging/linux/frameferry.desktop
 
   docker:
     runs-on: ubuntu-latest

@@ -32,14 +32,23 @@ Sprints are large batches: build a lot, test, fix, then the next batch. Each spr
 
 **Acceptance:** dropping a mixed selection from Photos produces JPEGs for photos and MP4s for videos with the `editor` preset.
 
-## Sprint 2 — Real-device hardening + polish
+## Sprint 2 — Real-device hardening + polish (in progress, 2026-12-19)
 
 **Goal:** Validate on a physical iPhone/iPad (macOS and Linux), cover Dolby Vision, slo-mo and Cinematic clips, and add a progress bar and JSON report.
+
+Batch 1 (PR `feat/sprint-2`, stacked on the desktop-app PR):
+
+- [x] Slo-mo: `--slomo keep|slow|realtime` (CLI + app); keep 120/240 fps by default, bake in 30 fps slow motion, or cap at 60 fps
+- [x] Metadata: `use_metadata_tags` on every video preset plus an exiftool copy (EXIF/GPS/XMP/QuickTime keys) on converted stills and video; `--no-metadata`; `doctor` reports exiftool
+- [x] Terminal progress bar (`--no-progress` fallback) and `--json PATH|-` per-file report with timings, errors and warnings
+- [x] macOS `FrameFerry.app` bundle + icon (`packaging/macos/build-app.sh`, ad-hoc signed), Linux `.desktop` entry + user install script; app opens files passed on the command line
+- [x] Tests: slo-mo rates/audio, JSON report (incl. a failing file and a skipped re-run), GPS/Make/date surviving JPEG→TIFF and MOV→ProRes; CI validates the .desktop file and builds the .app
+- [ ] Real-device runs on iPhone + iPad (macOS and Linux), Dolby Vision / Cinematic fixtures, 500-item library run
 
 **Acceptance:** documented real-device runs on both OSes; slo-mo keeps its high frame rate; no failed files on a 500-item library.
 
 ## Sprint 3 — Distribution + GUI
 
-**Goal:** Homebrew tap, prebuilt release binaries (macOS universal, Linux x86_64/arm64), crates.io, AppImage/Flatpak, and a simple drag-and-drop GUI (or Claude artifact front-end) on top of the CLI.
+**Goal:** Homebrew tap (and cask for `FrameFerry.app`), notarization, prebuilt release binaries (macOS universal, Linux x86_64/arm64), crates.io, AppImage/Flatpak, and a simple drag-and-drop GUI (or Claude artifact front-end) on top of the CLI.
 
 **Acceptance:** one-command install on both OSes; GUI converts a folder with any preset.
