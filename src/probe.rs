@@ -42,6 +42,13 @@ pub struct VideoInfo {
     pub hdr: bool,
     pub vfr: bool,
     pub has_audio: bool,
+    /// ffprobe index of the main picture stream (Cinematic clips carry extra video tracks).
+    pub index: usize,
+    /// Dolby Vision signalled by the codec tag (dvh1/dvhe/...) or a DOVI configuration record.
+    pub dolby_vision: bool,
+    pub dv_profile: Option<u64>,
+    /// Video tracks besides the main one (Cinematic disparity/depth tracks).
+    pub aux_video: usize,
 }
 
 impl Default for VideoInfo {
@@ -53,6 +60,10 @@ impl Default for VideoInfo {
             hdr: false,
             vfr: false,
             has_audio: false,
+            index: 0,
+            dolby_vision: false,
+            dv_profile: None,
+            aux_video: 0,
         }
     }
 }
@@ -78,28 +89,51 @@ pub fn standard_rate(fps: f64) -> Rate {
 
 pub fn parse(data: &Value) -> VideoInfo {
     let mut info = VideoInfo::default();
-    let mut seen_video = false;
-    for s in data["streams"].as_array().into_iter().flatten() {
-        match s["codec_type"].as_str() {
-            Some("audio") => info.has_audio = true,
-            Some("video")
-                if !seen_video && s["disposition"]["attached_pic"].as_i64() != Some(1) =>
-            {
-                seen_video = true;
-                info.width = s["width"].as_u64().unwrap_or(0) as u32;
-                info.height = s["height"].as_u64().unwrap_or(0) as u32;
-                let avg = parse_rate(s.get("avg_frame_rate"));
-                let raw = parse_rate(s.get("r_frame_rate"));
-                info.fps = standard_rate(avg.or(raw).unwrap_or(30.0));
-                info.vfr = matches!((avg, raw), (Some(a), Some(r)) if (a - r).abs() / r > 0.01);
-                info.hdr = matches!(
-                    s["color_transfer"].as_str(),
-                    Some("smpte2084" | "arib-std-b67")
-                );
-            }
-            _ => {}
-        }
-    }
+    let streams: Vec<&Value> = data["streams"].as_array().into_iter().flatten().collect();
+    info.has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let videos: Vec<(usize, &Value)> = streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1)
+        })
+        .map(|(i, s)| (i, *s))
+        .collect();
+    let area = |s: &Value| s["width"].as_u64().unwrap_or(0) * s["height"].as_u64().unwrap_or(0);
+    // The main picture is the largest video track; ties go to the first one.
+    let Some(&(pos, s)) = videos
+        .iter()
+        .min_by_key(|(_, s)| std::cmp::Reverse(area(s)))
+    else {
+        return info;
+    };
+    info.aux_video = videos.len() - 1;
+    info.index = s["index"].as_u64().map_or(pos, |i| i as usize);
+    info.width = s["width"].as_u64().unwrap_or(0) as u32;
+    info.height = s["height"].as_u64().unwrap_or(0) as u32;
+    let avg = parse_rate(s.get("avg_frame_rate"));
+    let raw = parse_rate(s.get("r_frame_rate"));
+    info.fps = standard_rate(avg.or(raw).unwrap_or(30.0));
+    info.vfr = matches!((avg, raw), (Some(a), Some(r)) if (a - r).abs() / r > 0.01);
+    info.hdr = matches!(
+        s["color_transfer"].as_str(),
+        Some("smpte2084" | "arib-std-b67")
+    );
+    let dovi = s["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| {
+            d["side_data_type"]
+                .as_str()
+                .is_some_and(|t| t.contains("DOVI"))
+        });
+    info.dolby_vision = dovi.is_some()
+        || matches!(
+            s["codec_tag_string"].as_str(),
+            Some("dvh1" | "dvhe" | "dva1" | "dvav")
+        );
+    info.dv_profile = dovi.and_then(|d| d["dv_profile"].as_u64());
     info
 }
 
@@ -145,5 +179,36 @@ mod tests {
             (3840, Rate(24, 1), false, false)
         );
         assert_eq!(standard_rate(59.94), Rate(60000, 1001));
+    }
+
+    #[test]
+    fn dolby_vision_fixture() {
+        let v: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/iphone-dolby-vision.json"))
+                .unwrap();
+        let i = parse(&v);
+        assert!(i.dolby_vision && i.hdr, "{i:?}");
+        assert_eq!(i.dv_profile, Some(8));
+        assert_eq!(
+            (i.width, i.height, i.index, i.aux_video),
+            (3840, 2160, 0, 0)
+        );
+        // tag alone (no side data) still counts
+        let tagged = serde_json::json!({"streams": [
+            {"index": 0, "codec_type": "video", "codec_tag_string": "dvh1", "width": 8, "height": 8}
+        ]});
+        assert!(parse(&tagged).dolby_vision);
+    }
+
+    #[test]
+    fn cinematic_fixture_picks_main_track() {
+        let v: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/iphone-cinematic.json")).unwrap();
+        let i = parse(&v);
+        assert_eq!((i.width, i.height), (1920, 1080));
+        assert_eq!(i.index, 1, "disparity track is skipped");
+        assert_eq!(i.aux_video, 1);
+        assert!(i.dolby_vision && i.has_audio);
+        assert_eq!(i.fps, Rate(30, 1));
     }
 }

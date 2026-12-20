@@ -1,0 +1,54 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "hevc",
+      "codec_type": "video",
+      "codec_tag_string": "hvc1",
+      "width": 320,
+      "height": 180,
+      "pix_fmt": "gray10le",
+      "r_frame_rate": "30/1",
+      "avg_frame_rate": "30/1",
+      "disposition": {
+        "attached_pic": 0
+      }
+    },
+    {
+      "index": 1,
+      "codec_name": "hevc",
+      "codec_type": "video",
+      "codec_tag_string": "dvh1",
+      "width": 1920,
+      "height": 1080,
+      "pix_fmt": "yuv420p10le",
+      "color_transfer": "arib-std-b67",
+      "r_frame_rate": "30/1",
+      "avg_frame_rate": "30/1",
+      "disposition": {
+        "attached_pic": 0
+      },
+      "side_data_list": [
+        {
+          "side_data_type": "DOVI configuration record",
+          "dv_profile": 8
+        }
+      ]
+    },
+    {
+      "index": 2,
+      "codec_name": "aac",
+      "codec_type": "audio"
+    },
+    {
+      "index": 3,
+      "codec_type": "data",
+      "codec_tag_string": "mebx"
+    },
+    {
+      "index": 4,
+      "codec_type": "data",
+      "codec_tag_string": "mebx"
+    }
+  ]
+}

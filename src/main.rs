@@ -31,6 +31,12 @@ enum Cmd {
         /// Where originals are copied (default OUT/.frameferry/staging)
         #[arg(long)]
         staging: Option<PathBuf>,
+        /// How to reach the device: gphoto2 (PTP) or ifuse (mounted folder)
+        #[arg(long, value_enum, default_value = "auto")]
+        via: sources::Via,
+        /// Read an iPhone/iPad that is already mounted (e.g. by ifuse) at this folder
+        #[arg(long)]
+        mount: Option<PathBuf>,
     },
     /// Export from the macOS Photos app (incl. iCloud originals), then convert
     Photos {
@@ -271,9 +277,9 @@ fn doctor() -> ExitCode {
             .output();
         let z = filters.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(" zscale "));
         check(
-            "ffmpeg zscale (HDR tone-mapping)",
+            "ffmpeg zscale (best HDR tone-mapping; swscale is used without it)",
             z,
-            "use an ffmpeg build with libzimg, or pass --keep-hdr",
+            "optional: an ffmpeg build with libzimg",
             false,
         );
     }
@@ -319,6 +325,35 @@ fn doctor() -> ExitCode {
             }
         );
     }
+    if sources::which("ffmpeg") {
+        let engine = if frameferry::convert::tonemap_filter().starts_with("zscale") {
+            "zscale + tonemap"
+        } else {
+            "swscale (no zscale in this ffmpeg)"
+        };
+        println!("     HDR tone-mapping: {engine}");
+    }
+    check(
+        "ifuse (iPhone/iPad as a mounted folder; alternative to gphoto2)",
+        sources::which("ifuse"),
+        if mac {
+            "install macFUSE, then brew install gromgit/fuse/ifuse-mac"
+        } else {
+            "sudo apt install ifuse libimobiledevice-utils"
+        },
+        false,
+    );
+    if sources::which("idevice_id") {
+        let ids = sources::detect_ifuse_devices();
+        println!(
+            "     libimobiledevice: {}",
+            if ids.is_empty() {
+                "none connected".into()
+            } else {
+                ids.join(", ")
+            }
+        );
+    }
     if mac {
         check(
             "osxphotos (Photos library)",
@@ -339,8 +374,24 @@ fn real_main() -> Result<ExitCode> {
             }
             convert_folder(&source, &common)
         }
-        Cmd::Device { common, staging } => {
-            let root = sources::pull_from_device(&common.staging(&staging), common.dry_run)?;
+        Cmd::Device {
+            common,
+            staging,
+            via,
+            mount,
+        } => {
+            let staging = common.staging(&staging);
+            let via = if mount.is_some() {
+                sources::Via::Ifuse
+            } else {
+                sources::resolve_via(via)
+            };
+            let root = match via {
+                sources::Via::Ifuse => {
+                    sources::pull_via_ifuse(&staging, mount.as_deref(), common.dry_run)?
+                }
+                _ => sources::pull_from_device(&staging, common.dry_run)?,
+            };
             if common.dry_run {
                 Ok(ExitCode::SUCCESS)
             } else {
