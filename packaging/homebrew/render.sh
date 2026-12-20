@@ -42,7 +42,7 @@ class Frameferry < Formula
   def caveats
     <<~EOS
       For iPhone/iPad over USB also install gphoto2 or ifuse (libimobiledevice).
-      Run `frameferry doctor` to check your setup.
+      Run "frameferry doctor" to check your setup.
     EOS
   end
 

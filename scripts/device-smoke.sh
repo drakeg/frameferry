@@ -4,7 +4,7 @@
 #   scripts/device-smoke.sh            # tries gphoto2 and ifuse, whichever is installed
 # Writes reports to device-runs/<date>-<os>-<via>/ (report.json + summary.txt) for SPRINTS.md.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 BIN="${BIN:-target/release/frameferry}"
 [ -x "$BIN" ] || cargo build --release --bin frameferry
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
