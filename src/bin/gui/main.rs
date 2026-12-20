@@ -5,7 +5,7 @@
 mod macos;
 
 use eframe::egui;
-use frameferry::convert::{self, Event, Kind, Layout, Options};
+use frameferry::convert::{self, Event, Kind, Layout, Options, SlowMo};
 use frameferry::presets::PRESETS;
 use frameferry::sources::{self, media_kind, MediaKind};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ struct App {
     out_dir: PathBuf,
     date_folders: bool,
     keep_hdr: bool,
+    slomo: SlowMo,
     running: Option<(Receiver<Msg>, usize, usize)>, // (events, finished, total)
     message: String,
 }
@@ -68,9 +69,18 @@ impl App {
             out_dir: default_out_dir(),
             date_folders: false,
             keep_hdr: false,
+            slomo: SlowMo::Keep,
             running: None,
             message: "Drop photos or videos here, or click Choose…".into(),
         }
+    }
+
+    /// Files passed on the command line (e.g. "Open with FrameFerry" from a Linux file manager).
+    fn with_args(mut self, args: Vec<PathBuf>) -> Self {
+        if !args.is_empty() {
+            self.add_paths(args);
+        }
+        self
     }
 
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -109,8 +119,6 @@ impl App {
             return;
         }
         let opts = Options {
-            preset: &PRESETS[self.preset],
-            out_dir: self.out_dir.clone(),
             layout: if self.date_folders {
                 Layout::Date
             } else {
@@ -118,8 +126,9 @@ impl App {
             },
             keep_hdr: self.keep_hdr,
             jobs: std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1)),
-            dry_run: false,
             force: true, // the user picked these explicitly
+            slomo: self.slomo,
+            ..Options::new(&PRESETS[self.preset], self.out_dir.clone())
         };
         let (tx, rx) = channel();
         let total = files.len();
@@ -288,6 +297,13 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.date_folders, "Sort into date folders");
                 ui.checkbox(&mut self.keep_hdr, "Keep HDR video");
+                egui::ComboBox::from_label("Slo-mo")
+                    .selected_text(slomo_label(self.slomo))
+                    .show_ui(ui, |ui| {
+                        for s in [SlowMo::Keep, SlowMo::Slow, SlowMo::Realtime] {
+                            ui.selectable_value(&mut self.slomo, s, slomo_label(s));
+                        }
+                    });
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -380,7 +396,20 @@ impl eframe::App for App {
     }
 }
 
+fn slomo_label(s: SlowMo) -> &'static str {
+    match s {
+        SlowMo::Keep => "Keep high frame rate",
+        SlowMo::Slow => "Slow motion (30 fps)",
+        SlowMo::Realtime => "Normal speed (60 fps)",
+    }
+}
+
 fn main() -> eframe::Result {
+    let args: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FrameFerry")
@@ -392,6 +421,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "FrameFerry",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(|cc| Ok(Box::new(App::new(cc).with_args(args)))),
     )
 }

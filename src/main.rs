@@ -2,10 +2,12 @@
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use frameferry::convert::{self, Layout, Options};
+use frameferry::convert::{self, Event, Layout, Options, SlowMo};
 use frameferry::{presets, sources};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Mutex;
 
 #[derive(Parser)]
 #[command(name = "frameferry", version, about)]
@@ -77,6 +79,18 @@ struct Common {
     /// Redo files already converted
     #[arg(long)]
     force: bool,
+    /// Slo-mo clips (above 60 fps): keep the high rate, bake in slow motion, or play at normal speed
+    #[arg(long, value_enum, default_value = "keep")]
+    slomo: SlowMo,
+    /// Don't copy EXIF/GPS/camera metadata with exiftool
+    #[arg(long)]
+    no_metadata: bool,
+    /// Write a JSON report of every file to PATH (`-` for stdout)
+    #[arg(long, value_name = "PATH")]
+    json: Option<PathBuf>,
+    /// Plain one-line-per-file output instead of a progress bar
+    #[arg(long)]
+    no_progress: bool,
 }
 
 impl Common {
@@ -87,6 +101,73 @@ impl Common {
     }
 }
 
+/// Terminal progress bar on stderr; falls back to one line per file.
+struct Progress {
+    bar: bool,
+    last: Mutex<usize>,
+}
+
+impl Progress {
+    fn new(c: &Common) -> Self {
+        Self {
+            bar: !c.no_progress && std::io::stderr().is_terminal(),
+            last: Mutex::new(0),
+        }
+    }
+
+    fn event(&self, e: Event) {
+        if !self.bar {
+            return convert::print_event(e);
+        }
+        let mut err = std::io::stderr().lock();
+        let (finished, total, name) = match &e {
+            Event::Done {
+                dst,
+                warning,
+                finished,
+                total,
+                ..
+            } => {
+                if let Some(w) = warning {
+                    let _ = writeln!(err, "\r\x1b[2K  warning: {}: {w}", dst.display());
+                }
+                (*finished, *total, dst.file_name().unwrap_or_default())
+            }
+            Event::Failed {
+                src,
+                error,
+                finished,
+                total,
+            } => {
+                let _ = writeln!(err, "\r\x1b[2KFAILED {}: {error}", src.display());
+                (*finished, *total, src.file_name().unwrap_or_default())
+            }
+        };
+        *self.last.lock().unwrap() = total;
+        let _ = write!(
+            err,
+            "\r\x1b[2K{} {finished}/{total} {}",
+            bar(finished, total, 30),
+            name.to_string_lossy()
+        );
+        let _ = err.flush();
+    }
+
+    fn finish(&self) {
+        if self.bar && *self.last.lock().unwrap() > 0 {
+            eprintln!();
+        }
+    }
+}
+
+fn bar(done: usize, total: usize, width: usize) -> String {
+    let filled = (done * width)
+        .checked_div(total)
+        .unwrap_or(width)
+        .min(width);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
+}
+
 fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     let files = sources::filter_live_photos(sources::scan_folder(root), &c.live_photos);
     if files.is_empty() {
@@ -94,25 +175,50 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
         return Ok(ExitCode::from(1));
     }
     let opts = Options {
-        preset: presets::get(&c.preset)?,
-        out_dir: c.out.clone(),
         layout: c.layout,
         keep_hdr: c.keep_hdr,
         jobs: c.jobs,
         dry_run: c.dry_run,
         force: c.force,
+        slomo: c.slomo,
+        metadata: !c.no_metadata,
+        ..Options::new(presets::get(&c.preset)?, c.out.clone())
     };
-    let rep = convert::run(
-        convert::plan(&files, root, &opts)?,
-        &opts,
-        &convert::print_event,
-    )?;
-    println!(
+    let progress = Progress::new(c);
+    let rep = convert::run(convert::plan(&files, root, &opts)?, &opts, &|e| {
+        progress.event(e)
+    })?;
+    progress.finish();
+    let json_stdout = c.json.as_deref() == Some(Path::new("-"));
+    if opts.dry_run && !json_stdout {
+        for f in &rep.files {
+            if f.outcome == convert::Outcome::Planned {
+                println!("[{:?}] {} -> {}", f.kind, f.src.display(), f.dst.display());
+            }
+        }
+    }
+    for w in &rep.warnings {
+        eprintln!("warning: {w}");
+    }
+    let summary = format!(
         "done: {} converted, {} already done, {} failed",
         rep.done.len(),
         rep.skipped.len(),
         rep.failed.len()
     );
+    match &c.json {
+        Some(p) => {
+            let text = serde_json::to_string_pretty(&rep.to_json(&opts))?;
+            if json_stdout {
+                println!("{text}");
+                eprintln!("{summary}");
+            } else {
+                std::fs::write(p, text + "\n")?;
+                println!("{summary} (report: {})", p.display());
+            }
+        }
+        None => println!("{summary}"),
+    }
     Ok(ExitCode::from(u8::from(!rep.failed.is_empty())))
 }
 
@@ -186,6 +292,16 @@ fn doctor() -> ExitCode {
             false,
         );
     }
+    check(
+        "exiftool (GPS/camera metadata on converted files)",
+        sources::which("exiftool"),
+        if mac {
+            "brew install exiftool"
+        } else {
+            "sudo apt install libimage-exiftool-perl"
+        },
+        false,
+    );
     check(
         "gphoto2 (iPhone/iPad over USB)",
         sources::which("gphoto2"),
@@ -266,4 +382,15 @@ fn main() -> ExitCode {
         eprintln!("error: {e:#}");
         ExitCode::from(2)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn progress_bar() {
+        assert_eq!(super::bar(0, 4, 4), "[----]");
+        assert_eq!(super::bar(2, 4, 4), "[##--]");
+        assert_eq!(super::bar(4, 4, 4), "[####]");
+        assert_eq!(super::bar(0, 0, 4), "[####]");
+    }
 }

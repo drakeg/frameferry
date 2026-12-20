@@ -12,4 +12,5 @@ Prefer Conventional Commits to clarify changes, but manually verify impact befor
 
 | Version | Date | Notes |
 | --- | --- | --- |
+| Unreleased (0.1.0) | 2026-12-19 | Sprint 2 batch 1: `--slomo`, exiftool metadata copy and `--no-metadata`, progress bar, `--json` report, macOS .app bundle + icon, Linux .desktop entry. |
 | Unreleased (0.1.0) | 2026-12-19 | Sprint 1 MVP (Rust): device/Photos/folder sources, four presets, HEIC conversion, Live Photos, incremental manifest. |

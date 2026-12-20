@@ -1,7 +1,7 @@
 //! Plan and run conversions, with a manifest so repeat runs only do new files.
 
 use crate::presets::Preset;
-use crate::probe::{probe, VideoInfo};
+use crate::probe::{probe, Rate, VideoInfo};
 use crate::sources::{ext_of, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
@@ -12,6 +12,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// RAW and animations go through untouched.
 const COPY_IMAGE_EXTS: &[&str] = &["dng", "gif"];
@@ -36,6 +37,21 @@ pub enum Layout {
     Date,
 }
 
+/// What to do with high-frame-rate (slo-mo, above 60 fps) clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum SlowMo {
+    /// Keep the high frame rate (120/240 fps) so the editor can slow it down
+    #[default]
+    Keep,
+    /// Bake in slow motion: play every frame at 30 fps (audio is dropped)
+    Slow,
+    /// Normal speed, capped at 60 fps
+    Realtime,
+}
+
+/// Anything above this is treated as slo-mo.
+const HIGH_FPS: f64 = 61.0;
+
 pub struct Options {
     pub preset: &'static Preset,
     pub out_dir: PathBuf,
@@ -44,6 +60,25 @@ pub struct Options {
     pub jobs: usize,
     pub dry_run: bool,
     pub force: bool,
+    pub slomo: SlowMo,
+    /// Copy EXIF/GPS/dates onto converted files with exiftool when it is installed.
+    pub metadata: bool,
+}
+
+impl Options {
+    pub fn new(preset: &'static Preset, out_dir: PathBuf) -> Self {
+        Self {
+            preset,
+            out_dir,
+            layout: Layout::Mirror,
+            keep_hdr: false,
+            jobs: 2,
+            dry_run: false,
+            force: false,
+            slomo: SlowMo::Keep,
+            metadata: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -54,11 +89,70 @@ pub struct Job {
     pub key: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Converted,
+    Skipped,
+    Failed,
+    Planned,
+}
+
+/// One line of the per-file report.
+#[derive(Debug, Clone)]
+pub struct FileResult {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub kind: Kind,
+    pub outcome: Outcome,
+    pub error: Option<String>,
+    pub warning: Option<String>,
+    pub seconds: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub done: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
     pub failed: Vec<(PathBuf, String)>,
+    pub files: Vec<FileResult>,
+    pub warnings: Vec<String>,
+    pub seconds: f64,
+}
+
+impl Report {
+    /// Machine-readable report (`--json`).
+    pub fn to_json(&self, opts: &Options) -> Value {
+        let files: Vec<Value> = self
+            .files
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "src": f.src.to_string_lossy(),
+                    "dst": f.dst.to_string_lossy(),
+                    "kind": format!("{:?}", f.kind).to_lowercase(),
+                    "status": format!("{:?}", f.outcome).to_lowercase(),
+                    "error": f.error,
+                    "warning": f.warning,
+                    "seconds": (f.seconds * 1000.0).round() / 1000.0,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "frameferry": env!("CARGO_PKG_VERSION"),
+            "preset": opts.preset.name,
+            "out": opts.out_dir.to_string_lossy(),
+            "dry_run": opts.dry_run,
+            "seconds": (self.seconds * 1000.0).round() / 1000.0,
+            "summary": {
+                "converted": self.done.len(),
+                "skipped": self.skipped.len(),
+                "failed": self.failed.len(),
+                "planned": self.files.iter().filter(|f| f.outcome == Outcome::Planned).count(),
+            },
+            "warnings": self.warnings,
+            "files": files,
+        })
+    }
 }
 
 /// Cheap, stable identity: size plus a hash of the first and last 64 KiB.
@@ -162,18 +256,38 @@ pub fn plan(files: &[PathBuf], root: &Path, opts: &Options) -> Result<Vec<Job>> 
     Ok(jobs)
 }
 
+/// Output frame rate and, for baked-in slow motion, the PTS stretch factor.
+pub fn output_rate(info: &VideoInfo, slomo: SlowMo) -> (Rate, Option<f64>) {
+    if info.fps.as_f64() <= HIGH_FPS {
+        return (info.fps, None);
+    }
+    match slomo {
+        SlowMo::Keep => (info.fps, None),
+        SlowMo::Slow => (Rate(30, 1), Some(info.fps.as_f64() / 30.0)),
+        SlowMo::Realtime => (Rate(60, 1), None),
+    }
+}
+
 pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -> Command {
     let p = opts.preset;
-    let mut filters = vec![];
+    let (fps, stretch) = output_rate(info, opts.slomo);
+    let mut filters: Vec<String> = vec![];
     if info.hdr && !opts.keep_hdr {
-        filters.push(TONEMAP);
+        filters.push(TONEMAP.into());
     }
-    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    if let Some(f) = stretch {
+        filters.push(format!("setpts={f:.6}*PTS"));
+    }
+    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(src);
-    cmd.args(["-map", "0:v:0", "-map", "0:a:0?", "-vf", &filters.join(",")]);
-    cmd.args(["-fps_mode", "cfr", "-r", &info.fps.to_string()])
+    cmd.args(["-map", "0:v:0"]);
+    if stretch.is_none() {
+        cmd.args(["-map", "0:a:0?"]);
+    }
+    cmd.args(["-vf", &filters.join(",")]);
+    cmd.args(["-fps_mode", "cfr", "-r", &fps.to_string()])
         .args(p.video_args);
     if let Some(fmt) = p.pix_fmt {
         cmd.args(["-pix_fmt", fmt]);
@@ -181,9 +295,10 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     if info.hdr && opts.keep_hdr {
         cmd.args(["-color_primaries", "bt2020", "-colorspace", "bt2020nc"]);
     }
-    cmd.args(p.audio_args)
-        .args(["-map_metadata", "0"])
-        .args(p.container_args);
+    if stretch.is_none() {
+        cmd.args(p.audio_args);
+    }
+    cmd.args(["-map_metadata", "0"]).args(p.container_args);
     cmd.args(["-f", if p.video_ext == ".mp4" { "mp4" } else { "mov" }])
         .arg(tmp);
     cmd
@@ -242,7 +357,39 @@ fn copy_times(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_job(job: &Job, opts: &Options) -> Result<()> {
+/// exiftool arguments that copy EXIF/GPS/XMP/QuickTime tags from `src` onto `dst`.
+/// Orientation/rotation are left to the converter, which already applied them.
+pub fn exiftool_command(src: &Path, dst: &Path) -> Command {
+    let mut cmd = Command::new("exiftool");
+    cmd.args([
+        "-q",
+        "-q",
+        "-m",
+        "-P",
+        "-overwrite_original",
+        "-api",
+        "LargeFileSupport=1",
+        "-tagsFromFile",
+    ])
+    .arg(src)
+    .args([
+        "-all:all",
+        "--Orientation",
+        "--Rotation",
+        "--ThumbnailImage",
+    ])
+    .arg(dst);
+    cmd
+}
+
+/// Best-effort metadata copy; returns a warning instead of failing the file.
+fn copy_metadata(src: &Path, dst: &Path) -> Option<String> {
+    run_tool(exiftool_command(src, dst))
+        .err()
+        .map(|e| format!("metadata not copied: {e:#}"))
+}
+
+fn run_job(job: &Job, opts: &Options, exiftool: bool) -> Result<Option<String>> {
     let parent = job.dst.parent().context("bad destination")?;
     std::fs::create_dir_all(parent)?;
     let stem = job.dst.file_stem().unwrap_or_default().to_string_lossy();
@@ -260,9 +407,12 @@ fn run_job(job: &Job, opts: &Options) -> Result<()> {
             Kind::Image => run_tool(image_command(&job.src, &tmp, &ext))?,
             Kind::Video => run_tool(video_command(&job.src, &tmp, &probe(&job.src)?, opts))?,
         }
+        let warning = (job.kind != Kind::Copy && opts.metadata && exiftool)
+            .then(|| copy_metadata(&job.src, &tmp))
+            .flatten();
         copy_times(&job.src, &tmp)?;
         std::fs::rename(&tmp, &job.dst)?;
-        Ok(())
+        Ok(warning)
     })();
     let _ = std::fs::remove_file(&tmp);
     result
@@ -290,6 +440,7 @@ pub enum Event {
     Done {
         src: PathBuf,
         dst: PathBuf,
+        warning: Option<String>,
         finished: usize,
         total: usize,
     },
@@ -301,25 +452,30 @@ pub enum Event {
     },
 }
 
-/// Print progress to the terminal (used by the CLI).
+/// Print one line per file (used by the CLI when stderr is not a terminal).
 pub fn print_event(e: Event) {
     match e {
         Event::Done {
             dst,
+            warning,
             finished,
             total,
             ..
         } => {
-            println!(
+            eprintln!(
                 "[{finished}/{total}] {}",
                 dst.file_name().unwrap_or_default().to_string_lossy()
-            )
+            );
+            if let Some(w) = warning {
+                eprintln!("  warning: {w}");
+            }
         }
         Event::Failed { src, error, .. } => eprintln!("FAILED {}: {error}", src.display()),
     }
 }
 
 pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) -> Result<Report> {
+    let started = Instant::now();
     let mut report = Report::default();
     let manifest = load_manifest(&opts.out_dir);
     let mut todo = vec![];
@@ -329,15 +485,41 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
             .and_then(Value::as_str)
             .is_some_and(|p| opts.out_dir.join(p).exists());
         if done && !opts.force {
+            report.files.push(FileResult {
+                src: job.src.clone(),
+                dst: job.dst,
+                kind: job.kind,
+                outcome: Outcome::Skipped,
+                error: None,
+                warning: None,
+                seconds: 0.0,
+            });
             report.skipped.push(job.src);
         } else {
             todo.push(job);
         }
     }
+    let exiftool = opts.metadata && which("exiftool");
+    if opts.metadata && !exiftool && todo.iter().any(|j| j.kind != Kind::Copy) {
+        report.warnings.push(
+            "exiftool not found: GPS/camera metadata may be incomplete on converted files \
+             (install exiftool; see `frameferry doctor`)"
+                .into(),
+        );
+    }
     if opts.dry_run {
-        for j in &todo {
-            println!("[{:?}] {} -> {}", j.kind, j.src.display(), j.dst.display());
+        for j in todo {
+            report.files.push(FileResult {
+                src: j.src,
+                dst: j.dst,
+                kind: j.kind,
+                outcome: Outcome::Planned,
+                error: None,
+                warning: None,
+                seconds: 0.0,
+            });
         }
+        report.seconds = started.elapsed().as_secs_f64();
         return Ok(report);
     }
     let total = todo.len();
@@ -349,58 +531,71 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                 let Some(job) = queue.lock().unwrap().next() else {
                     break;
                 };
-                let res = run_job(&job, opts);
+                let t = Instant::now();
+                let res = run_job(&job, opts, exiftool);
+                let seconds = t.elapsed().as_secs_f64();
                 let mut guard = state.lock().unwrap();
                 let (report, manifest) = &mut *guard;
-                match res {
-                    Ok(()) => {
+                let mut entry = FileResult {
+                    src: job.src.clone(),
+                    dst: job.dst.clone(),
+                    kind: job.kind,
+                    outcome: Outcome::Converted,
+                    error: None,
+                    warning: None,
+                    seconds,
+                };
+                let event = match res {
+                    Ok(warning) => {
                         let rel = job.dst.strip_prefix(&opts.out_dir).unwrap_or(&job.dst);
                         manifest.insert(job.key.clone(), Value::from(rel.to_string_lossy()));
                         report.done.push(job.dst.clone());
                         if let Err(e) = save_manifest(&opts.out_dir, manifest) {
                             eprintln!("warning: could not save manifest: {e}");
                         }
-                        let finished = report.done.len() + report.failed.len();
-                        on_event(Event::Done {
-                            src: job.src.clone(),
-                            dst: job.dst.clone(),
-                            finished,
+                        entry.warning.clone_from(&warning);
+                        Event::Done {
+                            src: job.src,
+                            dst: job.dst,
+                            warning,
+                            finished: report.done.len() + report.failed.len(),
                             total,
-                        });
+                        }
                     }
                     Err(e) => {
                         let error = format!("{e:#}");
                         report.failed.push((job.src.clone(), error.clone()));
-                        let finished = report.done.len() + report.failed.len();
-                        on_event(Event::Failed {
-                            src: job.src.clone(),
+                        entry.outcome = Outcome::Failed;
+                        entry.error = Some(error.clone());
+                        Event::Failed {
+                            src: job.src,
                             error,
-                            finished,
+                            finished: report.done.len() + report.failed.len(),
                             total,
-                        });
+                        }
                     }
-                }
+                };
+                report.files.push(entry);
+                drop(guard);
+                on_event(event);
             });
         }
     });
-    Ok(state.into_inner().unwrap().0)
+    let mut report = state.into_inner().unwrap().0;
+    report.seconds = started.elapsed().as_secs_f64();
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presets::get;
-    use crate::probe::Rate;
 
     fn opts(preset: &str, out: &Path, layout: Layout) -> Options {
         Options {
-            preset: get(preset).unwrap(),
-            out_dir: out.into(),
             layout,
-            keep_hdr: false,
             jobs: 1,
-            dry_run: false,
-            force: false,
+            ..Options::new(get(preset).unwrap(), out.into())
         }
     }
 
@@ -449,7 +644,9 @@ mod tests {
         ));
         let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
         assert!(
-            vf.contains("tonemap") && a.contains(&"cfr".into()) && a.contains(&"+faststart".into())
+            vf.contains("tonemap")
+                && a.contains(&"cfr".into())
+                && a.iter().any(|x| x.contains("faststart"))
         );
         o.keep_hdr = true;
         let a = args(video_command(
@@ -479,5 +676,36 @@ mod tests {
         assert_ne!(jobs[0].key, jobs[1].key);
         let jobs = plan(&files, &src, &opts("editor", &out, Layout::Mirror)).unwrap();
         assert_eq!(jobs[1].dst, out.join("b/IMG_1.jpg"));
+    }
+
+    #[test]
+    fn slomo_rates() {
+        let hi = VideoInfo {
+            fps: Rate(240, 1),
+            ..Default::default()
+        };
+        let lo = VideoInfo::default();
+        assert_eq!(output_rate(&hi, SlowMo::Keep), (Rate(240, 1), None));
+        assert_eq!(output_rate(&hi, SlowMo::Slow), (Rate(30, 1), Some(8.0)));
+        assert_eq!(output_rate(&hi, SlowMo::Realtime), (Rate(60, 1), None));
+        assert_eq!(output_rate(&lo, SlowMo::Slow), (Rate(30, 1), None));
+        let mut o = opts("editor", Path::new("/o"), Layout::Flat);
+        o.slomo = SlowMo::Slow;
+        let a: Vec<String> = video_command(Path::new("i.mov"), Path::new("o.mp4"), &hi, &o)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(a.iter().any(|x| x.contains("setpts=8.000000*PTS")));
+        assert!(!a.iter().any(|x| x == "0:a:0?" || x == "aac"));
+    }
+
+    #[test]
+    fn exiftool_keeps_orientation_from_converter() {
+        let a: Vec<String> = exiftool_command(Path::new("s.HEIC"), Path::new("d.jpg"))
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(a.contains(&"-tagsFromFile".into()) && a.contains(&"--Orientation".into()));
+        assert_eq!(a.last().unwrap(), "d.jpg");
     }
 }
