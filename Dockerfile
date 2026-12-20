@@ -1,0 +1,14 @@
+FROM rust:1-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY tests ./tests
+RUN cargo build --release --locked
+
+FROM debian:stable-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg gphoto2 libheif-examples \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app/target/release/frameferry /usr/local/bin/frameferry
+ENTRYPOINT ["frameferry"]
+CMD ["doctor"]

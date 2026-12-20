@@ -1,0 +1,13 @@
+# Linux test/run environment. Put originals in ./media/in; converted files land in ./media/out.
+services:
+  frameferry:
+    build: .
+    volumes:
+      - ./media/in:/in:ro
+      - ./media/out:/out
+    command: ["convert", "/in", "-o", "/out", "-p", "editor"]
+  test:
+    build:
+      context: .
+      target: build
+    command: ["cargo", "test", "--locked"]

@@ -7,7 +7,7 @@ All constructive contributions, including AI-authored PRs, are welcome. Open an 
 1. Fork or branch from the current default branch.
 2. Use small scoped commits, preferably Conventional Commits: `feat:`, `fix:`, `docs:`, `test:`, `chore:`, or `feat!:` for breaking changes.
 3. Add or update unit tests and documentation for behavior changes.
-4. Run `ruff check .`, `pytest -q` (needs ffmpeg for integration tests), `docker compose run --rm test`, and `python3 /path/to/madmallard-repository-standards/scripts/audit.py --repo . --check`.
+4. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (needs ffmpeg for end-to-end tests), `docker compose run --rm test`, and `python3 /path/to/madmallard-repository-standards/scripts/audit.py --repo . --check`.
 5. Open a PR describing the linked issue, sprint, impact, test evidence, migration needs, rollback, and security considerations.
 6. When configured, wait for required CI checks before merge. Formal GitHub Review approval is optional by default: maintainers can click **Merge pull request** directly. Respect any repository-specific branch protections, resolve comments when relevant, keep changes traceable, and use squash merges where appropriate.
 

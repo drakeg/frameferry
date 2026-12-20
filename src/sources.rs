@@ -1,0 +1,213 @@
+//! Media sources: a folder, an iPhone/iPad over USB (gphoto2), or the macOS Photos library (osxphotos).
+
+use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use walkdir::WalkDir;
+
+pub const IMAGE_EXTS: &[&str] = &[
+    "heic", "heif", "jpg", "jpeg", "png", "dng", "tif", "tiff", "gif", "webp",
+];
+pub const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "3gp", "avi"];
+
+pub fn ext_of(p: &Path) -> String {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn is_image(p: &Path) -> bool {
+    IMAGE_EXTS.contains(&ext_of(p).as_str())
+}
+
+pub fn is_video(p: &Path) -> bool {
+    VIDEO_EXTS.contains(&ext_of(p).as_str())
+}
+
+pub fn which(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(tool).is_file()))
+        .unwrap_or(false)
+}
+
+/// Every media file under `root`, sorted; skips hidden folders, `._` files and AAE sidecars.
+pub fn scan_folder(root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .filter(|p| is_image(p) || is_video(p))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Live Photos are a still plus a short .MOV with the same stem in the same folder.
+/// `mode`: "both" keeps both, "still" drops the clip, "video" drops the still.
+pub fn filter_live_photos(files: Vec<PathBuf>, mode: &str) -> Vec<PathBuf> {
+    if mode == "both" {
+        return files;
+    }
+    let mut groups: HashMap<(PathBuf, String), Vec<&PathBuf>> = HashMap::new();
+    for f in &files {
+        let stem = f
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        groups
+            .entry((f.parent().unwrap_or(Path::new("")).to_path_buf(), stem))
+            .or_default()
+            .push(f);
+    }
+    let mut drop: HashSet<PathBuf> = HashSet::new();
+    for members in groups.values() {
+        let has_still = members.iter().any(|m| is_image(m));
+        let has_clip = members.iter().any(|m| is_video(m));
+        if has_still && has_clip {
+            let drop_video = mode == "still";
+            drop.extend(
+                members
+                    .iter()
+                    .filter(|m| is_video(m) == drop_video)
+                    .map(|m| (*m).clone()),
+            );
+        }
+    }
+    files.into_iter().filter(|f| !drop.contains(f)).collect()
+}
+
+/// Lines from `gphoto2 --auto-detect` naming attached cameras/phones.
+pub fn detect_devices() -> Vec<String> {
+    if !which("gphoto2") {
+        return vec![];
+    }
+    let out = Command::new("gphoto2").arg("--auto-detect").output();
+    out.map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .skip(2)
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn show(cmd: &Command) -> String {
+    let mut s = cmd.get_program().to_string_lossy().into_owned();
+    for a in cmd.get_args() {
+        s.push(' ');
+        s.push_str(&a.to_string_lossy());
+    }
+    s
+}
+
+/// Copy every photo/video off an unlocked, trusted iPhone/iPad via PTP. Repeat runs are incremental.
+pub fn pull_from_device(staging: &Path, dry_run: bool) -> Result<PathBuf> {
+    if !which("gphoto2") {
+        bail!("gphoto2 not found; install it (brew install gphoto2 / sudo apt install gphoto2)");
+    }
+    if detect_devices().is_empty() {
+        bail!("no iPhone/iPad detected: connect by USB, unlock it and tap 'Trust'");
+    }
+    std::fs::create_dir_all(staging)?;
+    let mut cmd = Command::new("gphoto2");
+    cmd.args(["--get-all-files", "--skip-existing", "--filename"])
+        .arg(staging.join("%f.%C"));
+    if dry_run {
+        println!("would run: {}", show(&cmd));
+        return Ok(staging.into());
+    }
+    if cfg!(target_os = "macos") {
+        // macOS's ptpcamerad holds the device; it restarts on its own later.
+        let _ = Command::new("killall").arg("ptpcamerad").output();
+    }
+    if !cmd.status().context("running gphoto2")?.success() {
+        bail!("gphoto2 import failed; keep the device unlocked and retry");
+    }
+    Ok(staging.into())
+}
+
+pub struct PhotosQuery<'a> {
+    pub albums: &'a [String],
+    pub since: Option<&'a str>,
+    pub library: Option<&'a Path>,
+}
+
+/// Export originals from Apple Photos with osxphotos, downloading iCloud originals on macOS.
+pub fn export_photos_library(staging: &Path, q: &PhotosQuery, dry_run: bool) -> Result<PathBuf> {
+    if !cfg!(target_os = "macos") && q.library.is_none() {
+        bail!("Photos export needs macOS (or --library pointing at a copied .photoslibrary)");
+    }
+    if !which("osxphotos") {
+        bail!("osxphotos not found; install it with: pipx install osxphotos (or brew install osxphotos)");
+    }
+    std::fs::create_dir_all(staging)?;
+    let mut cmd = Command::new("osxphotos");
+    cmd.arg("export")
+        .arg(staging)
+        .args(["--update", "--skip-edited", "--touch-file"]);
+    if cfg!(target_os = "macos") {
+        cmd.arg("--download-missing");
+    }
+    if let Some(lib) = q.library {
+        cmd.arg("--library").arg(lib);
+    }
+    for album in q.albums {
+        cmd.args(["--album", album]);
+    }
+    if let Some(since) = q.since {
+        cmd.args(["--from-date", since]);
+    }
+    if dry_run {
+        println!("would run: {}", show(&cmd));
+        return Ok(staging.into());
+    }
+    if !cmd.status().context("running osxphotos")?.success() {
+        bail!("osxphotos export failed");
+    }
+    Ok(staging.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[PathBuf]) -> Vec<String> {
+        v.iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn scan_and_live_photos() {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            "DCIM/IMG_1.HEIC",
+            "DCIM/IMG_1.MOV",
+            "DCIM/IMG_2.MOV",
+            "DCIM/IMG_1.AAE",
+            ".hidden/x.jpg",
+        ] {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let files = scan_folder(d.path());
+        assert_eq!(names(&files), ["IMG_1.HEIC", "IMG_1.MOV", "IMG_2.MOV"]);
+        assert_eq!(
+            names(&filter_live_photos(files.clone(), "still")),
+            ["IMG_1.HEIC", "IMG_2.MOV"]
+        );
+        assert_eq!(
+            names(&filter_live_photos(files, "video")),
+            ["IMG_1.MOV", "IMG_2.MOV"]
+        );
+    }
+}

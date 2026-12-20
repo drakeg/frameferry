@@ -1,7 +1,7 @@
 # FrameFerry
 
 <!-- madmallard-badges:start -->
-![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?logo=docker&logoColor=white) ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white) ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?logo=docker&logoColor=white) ![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)
 
 [![ci](https://github.com/drakeg/frameferry/actions/workflows/ci.yml/badge.svg)](https://github.com/drakeg/frameferry/actions/workflows/ci.yml) [![codeql](https://github.com/drakeg/frameferry/actions/workflows/codeql.yml/badge.svg)](https://github.com/drakeg/frameferry/actions/workflows/codeql.yml) [![License](https://img.shields.io/github/license/drakeg/frameferry)](https://github.com/drakeg/frameferry/blob/HEAD/LICENSE) [![Issues](https://img.shields.io/github/issues/drakeg/frameferry)](https://github.com/drakeg/frameferry/issues) [![Pull requests](https://img.shields.io/github/issues-pr/drakeg/frameferry)](https://github.com/drakeg/frameferry/pulls)
 <!-- madmallard-badges:end -->
@@ -14,21 +14,23 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 
 - **Three sources:** a USB-connected iPhone/iPad (`device`), the macOS Photos app including iCloud originals (`photos`), or any folder — AirDrop, Image Capture, a mounted phone or a backup (`convert`).
 - **Editor presets:** `editor` (H.264/AAC MP4 + JPEG — Filmora, CapCut, iMovie, Premiere, Final Cut, Shotcut, Kdenlive), `prores` (ProRes 422 HQ + TIFF), `dnxhr` (DNxHR HQ + PCM + PNG — DaVinci Resolve on Linux), `original` (plain copy).
-- **Fixes the iPhone quirks:** constant frame rate, HDR→SDR tone-mapping (or `--keep-hdr`), rotation, even dimensions, HEIC → JPEG/TIFF/PNG with EXIF and colour profile kept.
+- **Fixes the iPhone quirks:** constant frame rate, HDR→SDR tone-mapping (or `--keep-hdr`), rotation, even dimensions, HEIC → JPEG/TIFF/PNG (via `sips` on macOS, `heif-convert` or ffmpeg on Linux).
 - **Live Photos:** keep both parts, only the still, or only the motion clip.
 - **Incremental and safe:** originals are never changed; a manifest skips anything already converted; outputs are written atomically.
 - **Layouts:** mirror source folders, flat, or `YYYY/YYYY-MM-DD`.
 
 ## Install
 
+A single Rust binary that drives `ffmpeg` (and `gphoto2` / `osxphotos` for device and Photos import).
+
 ```bash
 # macOS
-brew install ffmpeg gphoto2
-pip install "frameferry[photos] @ git+https://github.com/drakeg/frameferry"
+brew install ffmpeg gphoto2 && pipx install osxphotos
+cargo install --git https://github.com/drakeg/frameferry
 
 # Debian/Ubuntu
-sudo apt install ffmpeg gphoto2 python3-pip
-pip install "frameferry @ git+https://github.com/drakeg/frameferry"
+sudo apt install ffmpeg gphoto2 libheif-examples
+cargo install --git https://github.com/drakeg/frameferry
 
 frameferry doctor   # checks ffmpeg, HEIC support, gphoto2, osxphotos and connected devices
 ```
@@ -55,12 +57,12 @@ Add `--dry-run` to preview, `-j 4` for more parallel work, `--force` to redo fil
 ## Testing
 
 ```bash
-pip install -e '.[dev]'
-ruff check . && pytest -q          # unit + ffmpeg integration tests
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
+cargo test                         # unit + ffmpeg end-to-end tests
 docker compose run --rm test       # same suite in a Linux container
 ```
 
-CI runs on Ubuntu and macOS (Python 3.10 and 3.13), plus the Docker suite and CodeQL.
+CI runs on Ubuntu and macOS, plus the Docker suite and CodeQL.
 
 ## Contributing
 
