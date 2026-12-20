@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev
+      - run: cargo build --release --locked --bins
+      - name: Package
+        run: |
+          V="${TAG#v}"; D="frameferry-$V-linux-${{ matrix.arch }}"
+          mkdir -p "$D" out
+          cp target/release/frameferry target/release/frameferry-gui README.md LICENSE "$D/"
+          cp packaging/linux/frameferry.desktop packaging/linux/install.sh assets/icon.png "$D/"
+          tar -czf "out/$D.tar.gz" -C . "$D"
+      - uses: actions/upload-artifact@v5
+        with: { name: "linux-${{ matrix.arch }}", path: out/* }
+
+  appimage:
+    needs: linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - uses: actions/download-artifact@v5
+        with: { name: linux-x86_64, path: in }
+      - name: Build AppImage
+        run: |
+          V="${TAG#v}"
+          tar -xzf in/*.tar.gz
+          D="frameferry-$V-linux-x86_64"
+          mkdir -p AppDir/usr/bin out
+          cp "$D/frameferry" "$D/frameferry-gui" AppDir/usr/bin/
+          sed 's|^Exec=.*|Exec=frameferry-gui %F|' "$D/frameferry.desktop" > AppDir/frameferry.desktop
+          cp "$D/icon.png" AppDir/frameferry.png
+          printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/frameferry-gui" "$@"\n' > AppDir/AppRun
+          chmod +x AppDir/AppRun
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "out/FrameFerry-$V-x86_64.AppImage"
+      - uses: actions/upload-artifact@v5
+        with: { name: appimage, path: out/* }
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+      - name: Build universal binaries
+        run: |
+          cargo build --release --locked --bins --target aarch64-apple-darwin
+          cargo build --release --locked --bins --target x86_64-apple-darwin
+          mkdir -p universal
+          for b in frameferry frameferry-gui; do
+            lipo -create -output "universal/$b" \
+              "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+          done
+          lipo -info universal/frameferry
+      - name: Import signing certificate
+        if: ${{ env.MACOS_CERT_P12 != '' }}
+        env:
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          echo "$MACOS_CERT_P12" | base64 --decode > cert.p12
+          security create-keychain -p ci build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p ci build.keychain
+          security import cert.p12 -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain >/dev/null
+          rm cert.p12
+          echo "SIGN_ID=$(security find-identity -v -p codesigning build.keychain | sed -n 's/.*"\(Developer ID Application.*\)"/\1/p' | head -1)" >> "$GITHUB_ENV"
+      - name: Build, sign and notarize the app
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          V="${TAG#v}"; mkdir -p out
+          BIN_DIR=universal SIGN_ID="${SIGN_ID:--}" packaging/macos/build-app.sh
+          if [ -n "${SIGN_ID:-}" ] && [ -n "$APPLE_ID" ]; then
+            packaging/macos/notarize.sh dist/FrameFerry.app "out/FrameFerry-$V-macos.zip"
+          else
+            echo "::warning::No Developer ID secrets: app is ad-hoc signed, not notarized"
+            ditto -c -k --keepParent dist/FrameFerry.app "out/FrameFerry-$V-macos.zip"
+          fi
+          D="frameferry-$V-macos-universal"; mkdir -p "$D"
+          cp dist/FrameFerry.app/Contents/Resources/bin/frameferry README.md LICENSE "$D/"
+          tar -czf "out/$D.tar.gz" "$D"
+      - uses: actions/upload-artifact@v5
+        with: { name: macos, path: out/* }
+
+  publish:
+    needs: [linux, appimage, macos]
+    runs-on: macos-latest
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - uses: actions/download-artifact@v5
+        with: { path: dist, merge-multiple: true }
+      - name: Checksums
+        run: cd dist && shasum -a 256 * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: GitHub release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            && gh release upload "$TAG" dist/* --clobber \
+            || gh release create "$TAG" dist/* --title "FrameFerry ${TAG#v}" --notes-file RELEASES.md
+      - name: Update Homebrew tap
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/drakeg/homebrew-tap.git" tap
+          packaging/homebrew/render.sh "${TAG#v}" dist tap
+          cd tap && git add -A && git -c user.name=frameferry-release -c user.email=actions@github.com \
+            commit -m "frameferry ${TAG#v}" && git push
+
+  crates:
+    needs: publish
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ env.TAG }}" }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev
+      - name: Publish to crates.io
+        env: { CARGO_REGISTRY_TOKEN: "${{ secrets.CARGO_REGISTRY_TOKEN }}" }
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then echo "::warning::CARGO_REGISTRY_TOKEN not set; skipping"; exit 0; fi
+          cargo publish --locked

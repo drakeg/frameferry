@@ -42,6 +42,16 @@ The macOS bundle is ad-hoc signed, not notarized: the first time, right-click it
 
 A single Rust binary that drives `ffmpeg` (and `gphoto2` or `ifuse` / `osxphotos` for device and Photos import). HDR tone-mapping uses ffmpeg's `zscale` when your build has it and swscale otherwise (Homebrew's ffmpeg has no `zscale`); `frameferry doctor` shows which.
 
+Prebuilt releases (from v0.2.0):
+
+```bash
+brew install drakeg/tap/frameferry          # CLI, macOS + Linux
+brew install --cask drakeg/tap/frameferry   # FrameFerry.app (macOS)
+# Linux: frameferry-<ver>-linux-<arch>.tar.gz or FrameFerry-<ver>-x86_64.AppImage from GitHub Releases
+```
+
+From source:
+
 ```bash
 # macOS
 brew install ffmpeg gphoto2 && pipx install osxphotos
