@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.drakeg.FrameFerry</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>FrameFerry</name>
+  <summary>Convert iPhone and iPad photos and videos into editor-friendly files</summary>
+  <description>
+    <p>FrameFerry pulls photos and videos from an iPhone, iPad or a folder and converts HEIC, HEVC, HDR and
+    Dolby Vision media into files that video editors open cleanly: H.264 MP4 with constant frame rate and
+    JPEG stills, with dates and GPS kept.</p>
+  </description>
+  <launchable type="desktop-id">io.github.drakeg.FrameFerry.desktop</launchable>
+  <url type="homepage">https://github.com/drakeg/frameferry</url>
+  <developer id="io.github.drakeg"><name>Greg Drake</name></developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-20"/>
+  </releases>
+</component>

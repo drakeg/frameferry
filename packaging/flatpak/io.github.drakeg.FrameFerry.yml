@@ -1,0 +1,92 @@
+# Build: packaging/flatpak/build.sh  (generates cargo-sources.json, then runs flatpak-builder)
+app-id: io.github.drakeg.FrameFerry
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+add-extensions:
+  # Full ffmpeg (HEVC, ProRes, zscale) without bundling codecs ourselves.
+  org.freedesktop.Platform.ffmpeg-full:
+    directory: lib/ffmpeg
+    version: '24.08'
+    add-ld-path: .
+command: frameferry-gui
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --device=all          # USB access for iPhone/iPad via gphoto2
+  - --filesystem=home
+  - --filesystem=/media
+  - --filesystem=/run/media
+  - --env=PATH=/app/bin:/app/lib/ffmpeg/bin:/usr/bin
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - '*.a'
+modules:
+  - name: libde265
+    buildsystem: cmake-ninja
+    config-opts: [-DENABLE_SDL=OFF, -DENABLE_DECODER=OFF]
+    sources:
+      - type: archive
+        url: https://github.com/strukturag/libde265/releases/download/v1.0.15/libde265-1.0.15.tar.gz
+        sha256: 00251986c29d34d3af7117ed05874950c875dd9292d016be29d3b3762666511d
+
+  - name: libheif
+    buildsystem: cmake-ninja
+    config-opts: [-DWITH_EXAMPLES=ON, -DWITH_GDK_PIXBUF=OFF, -DBUILD_TESTING=OFF, -DWITH_X265=OFF]
+    sources:
+      - type: archive
+        url: https://github.com/strukturag/libheif/releases/download/v1.19.5/libheif-1.19.5.tar.gz
+        sha256: d3cf0a76076115a070f9bc87cf5259b333a1f05806500045338798486d0afbaf
+
+  - name: exiftool
+    buildsystem: simple
+    build-commands:
+      - perl Makefile.PL
+      - make install PREFIX=/app INSTALLSITELIB=/app/lib/perl5 INSTALLSITEBIN=/app/bin INSTALLSITESCRIPT=/app/bin
+    post-install:
+      - sed -i '1a use lib "/app/lib/perl5";' /app/bin/exiftool
+    sources:
+      - type: archive
+        url: https://github.com/exiftool/exiftool/archive/refs/tags/13.10.tar.gz
+        sha256: a2e2739435c3b5106d411a538cecb2e138a1bf1b82fd5ad5059a678b4ed2b7da
+
+  - name: libgphoto2
+    config-opts: [--disable-static, --without-libxml-2.0]
+    sources:
+      - type: archive
+        url: https://github.com/gphoto/libgphoto2/releases/download/v2.5.31/libgphoto2-2.5.31.tar.xz
+        sha256: 8fc7bf40f979459509b87dd4ff1aae9b6c1c2b4724d37db576081eec15406ace
+
+  - name: gphoto2
+    config-opts: [--without-cdk, --without-aalib]
+    sources:
+      - type: archive
+        url: https://github.com/gphoto/gphoto2/releases/download/v2.5.28/gphoto2-2.5.28.tar.xz
+        sha256: ff3e32c7bd2a129d817dcd9e75ce51834409b1966e1f20e74c427c32ae732afa
+
+  - name: frameferry
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/frameferry/cargo
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --locked
+      - install -Dm755 target/release/frameferry -t /app/bin
+      - install -Dm755 target/release/frameferry-gui -t /app/bin
+      - install -Dm644 packaging/linux/frameferry.desktop /app/share/applications/io.github.drakeg.FrameFerry.desktop
+      - sed -i 's/^Icon=.*/Icon=io.github.drakeg.FrameFerry/' /app/share/applications/io.github.drakeg.FrameFerry.desktop
+      - install -Dm644 packaging/flatpak/io.github.drakeg.FrameFerry.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 assets/icon-256.png /app/share/icons/hicolor/256x256/apps/io.github.drakeg.FrameFerry.png
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json

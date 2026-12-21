@@ -1,6 +1,6 @@
 [package]
 name = "frameferry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Pull photos and videos from iPhone, iPad or Apple Photos and convert them into editor-friendly files."
 license = "MIT"
