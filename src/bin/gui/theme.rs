@@ -117,30 +117,30 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
 
 /// The little app mark drawn in the header.
 pub fn logo(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+    logo_sized(ui, 36.0);
+}
+
+/// The app mark at any size (drawn, so it never depends on font glyphs).
+pub fn logo_sized(ui: &mut egui::Ui, size: f32) {
+    let k = size / 36.0;
+    let w = Color32::WHITE;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(9), ACCENT);
+    p.rect_filled(rect, CornerRadius::same((9.0 * k) as u8), ACCENT);
     // film frame with sprocket holes and a forward arrow
-    let inner = rect.shrink(8.0);
-    p.rect_stroke(
-        inner,
-        CornerRadius::same(2),
-        Stroke::new(1.6, Color32::WHITE),
-        egui::StrokeKind::Inside,
-    );
+    let inner = rect.shrink(8.0 * k);
+    let r2 = CornerRadius::same((2.0 * k) as u8);
+    p.rect_stroke(inner, r2, Stroke::new(1.6 * k, w), egui::StrokeKind::Inside);
     for i in 0..3 {
-        let y = inner.top() + 3.0 + i as f32 * 6.0;
-        p.circle_filled(egui::pos2(inner.left() + 3.0, y), 1.0, Color32::WHITE);
-        p.circle_filled(egui::pos2(inner.right() - 3.0, y), 1.0, Color32::WHITE);
+        let y = inner.top() + (3.0 + i as f32 * 6.0) * k;
+        p.circle_filled(egui::pos2(inner.left() + 3.0 * k, y), k, w);
+        p.circle_filled(egui::pos2(inner.right() - 3.0 * k, y), k, w);
     }
     let c = inner.center();
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            egui::pos2(c.x - 3.0, c.y - 4.5),
-            egui::pos2(c.x + 4.5, c.y),
-            egui::pos2(c.x - 3.0, c.y + 4.5),
-        ],
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
+    let pts = vec![
+        egui::pos2(c.x - 3.0 * k, c.y - 4.5 * k),
+        egui::pos2(c.x + 4.5 * k, c.y),
+        egui::pos2(c.x - 3.0 * k, c.y + 4.5 * k),
+    ];
+    p.add(egui::Shape::convex_polygon(pts, w, Stroke::NONE));
 }

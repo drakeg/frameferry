@@ -86,6 +86,15 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 - [ ] Real-device results from `scripts/device-smoke.sh` (iPhone + iPad, macOS + Linux) — record below
 - [ ] Release test tag — blocked on `drakeg/homebrew-tap` + secrets (see batch 1)
 
+### GUI test pass (2026-12-21, macOS, Photos library)
+
+- [x] Menu bar present: FrameFerry / File / View / Window / Help
+- [x] Add Selected from Photos (menu + toolbar button): video IMG_2168.MOV → VIDEO, photo HPIM1095_1.JPG → PHOTO
+- [x] Convert (⌘↩): H.264/AAC 1080×1920 30 fps CFR MP4 + JPEG copy; both rows "Done · Show"; status "Finished 2 of 2"
+- [x] Remove row (×), Clear List, Clear disabled when empty
+- Fixed during the pass: icons rendered as empty boxes (emoji not in the font: now drawn/plain text); Photos selection export failed ("Can't get media item … of album": ids now parsed from the selection and exported by id); re-importing the same item added a duplicate (now deduped by name + size); stale status after Clear
+- Not covered: drag-and-drop from Photos (can't drag between apps from the background), About/Help/Window menu items, Choose Output Folder dialog
+
 ### Device smoke results
 
 | Date | Host | Device | Result | Notes |

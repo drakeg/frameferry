@@ -10,19 +10,15 @@ const SCRIPT: &str = r#"
 on run argv
     set dest to (POSIX file (item 1 of argv)) as alias
     tell application "Photos"
-        if (count of argv) is 1 then
-            set theItems to selection
-        else
-            set theItems to {}
-            repeat with i from 2 to count of argv
-                set u to item i of argv
-                try
-                    set end of theItems to media item id u
-                on error
-                    set end of theItems to media item id (u & "/L0/001")
-                end try
-            end repeat
-        end if
+        set theItems to {}
+        repeat with i from 2 to count of argv
+            set u to item i of argv
+            try
+                set end of theItems to media item id u
+            on error
+                set end of theItems to media item id (u & "/L0/001")
+            end try
+        end repeat
         if (count of theItems) is 0 then error "Nothing selected in Photos."
         export theItems to dest with using originals
         return count of theItems
@@ -63,6 +59,16 @@ pub fn export_originals(uuids: &[String], dest: &Path) -> Result<Vec<PathBuf>> {
     if !cfg!(target_os = "macos") {
         bail!("exporting from Photos needs macOS");
     }
+    let selected;
+    let uuids = if uuids.is_empty() {
+        selected = selected_ids()?;
+        if selected.is_empty() {
+            bail!("Nothing is selected in Photos. Select photos or videos there first.");
+        }
+        &selected[..]
+    } else {
+        uuids
+    };
     let out = Command::new("osascript")
         .arg("-e")
         .arg(SCRIPT)
@@ -86,9 +92,53 @@ pub fn export_originals(uuids: &[String], dest: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Ids of the items selected in Photos. Photos' selection references are tied to the album being
+/// viewed and often can't be dereferenced, so read the ids from their printed form instead.
+pub fn selected_ids() -> Result<Vec<String>> {
+    let out = Command::new("osascript")
+        .args(["-e", "tell application \"Photos\" to get selection"])
+        .output()
+        .context("running osascript")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("-1743") {
+            bail!("macOS blocked FrameFerry from controlling Photos. Allow it in System Settings → Privacy & Security → Automation.");
+        }
+        bail!("Couldn't read the Photos selection: {}", err.trim());
+    }
+    Ok(parse_selection(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_selection(s: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for part in s.split("media item id ").skip(1) {
+        let id: String = part
+            .trim_start_matches('"')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '/')
+            .collect();
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_selection_output() {
+        let out =
+            "media item id C1E607FC-8EFA-4BBE-96F0-D2C3E1BCCC96/L0/001 of album id 4DDE/L0/040, \
+                   media item id \"AA11/L0/001\" of album id 4DDE/L0/040\n";
+        assert_eq!(
+            parse_selection(out),
+            ["C1E607FC-8EFA-4BBE-96F0-D2C3E1BCCC96/L0/001", "AA11/L0/001"]
+        );
+        assert!(parse_selection("").is_empty());
+    }
 
     #[test]
     fn uuid_from_library_paths() {

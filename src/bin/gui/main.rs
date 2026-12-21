@@ -92,6 +92,7 @@ impl App {
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut added = 0;
         let mut photo_ids: Vec<String> = Vec::new();
+        let mut dupes = 0;
         for p in paths {
             // Photos hands out previews from inside its library (a video arrives as a JPEG);
             // ask Photos for the original instead.
@@ -109,7 +110,12 @@ impl App {
                 vec![p]
             };
             for f in files {
-                if self.items.iter().any(|i| i.path == f) {
+                if self
+                    .items
+                    .iter()
+                    .any(|i| i.path == f || same_file(&i.path, &f))
+                {
+                    dupes += 1;
                     continue;
                 }
                 let kind = media_kind(&f);
@@ -121,7 +127,11 @@ impl App {
                 });
             }
         }
-        self.message = format!("Added {added} item(s).");
+        self.message = if dupes > 0 {
+            format!("Added {added} item(s); {dupes} already in the list.")
+        } else {
+            format!("Added {added} item(s).")
+        };
         if !photo_ids.is_empty() {
             self.fetch_from_photos(photo_ids);
         }
@@ -268,7 +278,7 @@ impl App {
     fn target_label(&self, item: &Item) -> String {
         match convert::target(&item.path, &PRESETS[self.preset]) {
             Ok((ext, Kind::Copy)) => format!("copy as {ext}"),
-            Ok((ext, _)) => format!("→ {ext}"),
+            Ok((ext, _)) => format!("to {ext}"),
             Err(_) => "not a photo or video".into(),
         }
     }
@@ -388,7 +398,7 @@ impl eframe::App for App {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("FrameFerry").size(19.0).strong());
                         ui.label(
-                            egui::RichText::new("Photos & iPhone media → editor-ready files")
+                            egui::RichText::new("Photos & iPhone media, ready for your editor")
                                 .small()
                                 .weak(),
                         );
@@ -404,7 +414,7 @@ impl eframe::App for App {
                             && ui
                                 .add_enabled(
                                     !busy && self.photos_jobs.is_empty(),
-                                    egui::Button::new("📷  Add from Photos"),
+                                    egui::Button::new("Add from Photos"),
                                 )
                                 .on_hover_text("Select items in the Photos app, then click to import their originals")
                                 .clicked()
@@ -412,7 +422,7 @@ impl eframe::App for App {
                             act = Some(Action::AddFromPhotos);
                         }
                         if ui
-                            .add_enabled(!busy, theme::primary("＋  Add Files…"))
+                            .add_enabled(!busy, theme::primary("Add Files…"))
                             .clicked()
                         {
                             act = Some(Action::AddFiles);
@@ -561,14 +571,14 @@ impl eframe::App for App {
                         if photos > 0 {
                             theme::pill(
                                 ui,
-                                &format!("📷 {photos} photo{}", if photos == 1 { "" } else { "s" }),
+                                &format!("{photos} photo{}", if photos == 1 { "" } else { "s" }),
                                 theme::GREEN,
                             );
                         }
                         if videos > 0 {
                             theme::pill(
                                 ui,
-                                &format!("🎬 {videos} video{}", if videos == 1 { "" } else { "s" }),
+                                &format!("{videos} video{}", if videos == 1 { "" } else { "s" }),
                                 theme::PURPLE,
                             );
                         }
@@ -578,7 +588,7 @@ impl eframe::App for App {
                             .filter(|i| matches!(i.status, Status::Done(_)))
                             .count();
                         if done > 0 {
-                            theme::pill(ui, &format!("✔ {done} done"), theme::ACCENT);
+                            theme::pill(ui, &format!("{done} done"), theme::ACCENT);
                         }
                     });
                     ui.add_space(4.0);
@@ -602,7 +612,7 @@ impl eframe::App for App {
                     if self.items.is_empty() {
                         ui.vertical_centered(|ui| {
                             ui.add_space((ui.available_height() / 2.0 - 110.0).max(10.0));
-                            ui.label(egui::RichText::new("🎬  📷").size(42.0));
+                            theme::logo_sized(ui, 64.0);
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new("Drop photos or videos here")
@@ -624,7 +634,7 @@ impl eframe::App for App {
                                 };
                                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                                 if ui
-                                    .add_enabled(!busy, theme::primary("＋  Add Files…"))
+                                    .add_enabled(!busy, theme::primary("Add Files…"))
                                     .clicked()
                                 {
                                     act = Some(Action::AddFiles);
@@ -633,7 +643,7 @@ impl eframe::App for App {
                                     && ui
                                         .add_enabled(
                                             self.photos_jobs.is_empty(),
-                                            egui::Button::new("📷  Add from Photos"),
+                                            egui::Button::new("Add from Photos"),
                                         )
                                         .clicked()
                                 {
@@ -689,7 +699,10 @@ impl eframe::App for App {
                                                     if ui
                                                         .add_enabled(
                                                             !busy,
-                                                            egui::Button::new("✕").frame(false),
+                                                            egui::Button::new(
+                                                                egui::RichText::new("×").size(18.0),
+                                                            )
+                                                            .frame(false),
                                                         )
                                                         .on_hover_text("Remove from list")
                                                         .clicked()
@@ -710,7 +723,7 @@ impl eframe::App for App {
                                                         Status::Done(dst) => {
                                                             let r = theme::pill(
                                                                 ui,
-                                                                "✔ Done — show",
+                                                                "Done · Show",
                                                                 theme::GREEN,
                                                             )
                                                             .interact(egui::Sense::click())
@@ -728,7 +741,7 @@ impl eframe::App for App {
                                                             }
                                                         }
                                                         Status::Failed(e) => {
-                                                            theme::pill(ui, "✖ Failed", theme::RED)
+                                                            theme::pill(ui, "Failed", theme::RED)
                                                                 .on_hover_text(e);
                                                         }
                                                     }
@@ -836,7 +849,10 @@ impl App {
             Action::Convert if !busy && self.items.iter().any(|i| i.kind.is_some()) => {
                 self.start(ctx)
             }
-            Action::Clear if !busy => self.items.clear(),
+            Action::Clear if !busy => {
+                self.items.clear();
+                self.message = "Ready.".into();
+            }
             Action::Help => open_url("https://github.com/drakeg/frameferry#readme"),
             Action::Issues => open_url("https://github.com/drakeg/frameferry/issues/new"),
             Action::About => self.show_about = true,
@@ -881,6 +897,15 @@ fn open_url(url: &str) {
         "xdg-open"
     };
     let _ = std::process::Command::new(opener).arg(url).spawn();
+}
+
+/// Same name and size: the same Photos item exported twice lands in different temp folders.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.file_name() == b.file_name()
+        && match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.len() == y.len(),
+            _ => false,
+        }
 }
 
 fn slomo_label(s: SlowMo) -> &'static str {
