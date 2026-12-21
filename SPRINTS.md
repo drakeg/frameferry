@@ -73,4 +73,19 @@ Batch 1 (PR `feat/sprint-3`, stacked on `feat/sprint-2-batch-2`):
 - [x] CI: shellcheck on all scripts; formula/cask render + Ruby syntax check
 - [ ] Create `drakeg/homebrew-tap` and add secrets: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`, `HOMEBREW_TAP_TOKEN`, `CARGO_REGISTRY_TOKEN`
 - [ ] Tag `v0.2.0` and verify `brew install drakeg/tap/frameferry` and `brew install --cask drakeg/tap/frameferry`
-- [ ] Flatpak manifest (AppImage covers Linux one-file install for now)
+- [x] Flatpak manifest (`packaging/flatpak/`, batch 2)
+
+Batch 2 (PR `feat/sprint-3-batch-2`):
+
+- [x] Flatpak: `io.github.drakeg.FrameFerry.yml` (freedesktop 24.08 + rust-stable, ffmpeg-full extension, libheif/libde265, exiftool, libgphoto2 + gphoto2, USB access), AppStream metainfo, `build.sh` (generates `cargo-sources.json`, builds and installs)
+- [x] GUI: refuse paths inside a `.photoslibrary` (Photos derivatives: a dragged video showed up as its JPEG preview and was converted to a still); only file promises or exported files are queued
+- [x] Version 0.2.0; local `FrameFerry.app` (ad-hoc signed) built for testing
+- [ ] Verify the Flatpak build on a Linux box
+- [ ] Real-device results from `scripts/device-smoke.sh` (iPhone + iPad, macOS + Linux) — record below
+- [ ] Release test tag — blocked on `drakeg/homebrew-tap` + secrets (see batch 1)
+
+### Device smoke results
+
+| Date | Host | Device | Result | Notes |
+|------|------|--------|--------|-------|
+| _pending_ | | | | |

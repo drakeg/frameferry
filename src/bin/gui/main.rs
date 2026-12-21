@@ -85,7 +85,14 @@ impl App {
 
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut added = 0;
+        let mut skipped = 0;
         for p in paths {
+            // Files inside a Photos library are previews/derivatives (a video shows up as a JPEG
+            // thumbnail), never the original. Only file promises or exported files are trusted.
+            if sources::inside_photos_library(&p) {
+                skipped += 1;
+                continue;
+            }
             let files = if p.is_dir() {
                 sources::scan_folder(&p)
             } else {
@@ -104,7 +111,11 @@ impl App {
                 });
             }
         }
-        self.message = format!("Added {added} item(s).");
+        self.message = if skipped > 0 {
+            format!("Added {added} item(s). Skipped {skipped} Photos library preview(s): drag from Photos again or export the originals.")
+        } else {
+            format!("Added {added} item(s).")
+        };
     }
 
     fn start(&mut self, ctx: &egui::Context) {
