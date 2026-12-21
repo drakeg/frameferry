@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod theme;
 
 use eframe::egui;
 use frameferry::convert::{self, Event, Kind, Layout, Options, SlowMo};
@@ -45,6 +46,7 @@ struct App {
     running: Option<(Receiver<Msg>, usize, usize)>, // (events, finished, total)
     message: String,
     photos_jobs: Vec<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
+    show_about: bool,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -63,6 +65,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(target_os = "macos")]
         macos::install(cc);
+        theme::apply(&cc.egui_ctx);
         let _ = cc;
         Self {
             items: vec![],
@@ -72,8 +75,9 @@ impl App {
             keep_hdr: false,
             slomo: SlowMo::Keep,
             running: None,
-            message: "Drop photos or videos here, or click Choose…".into(),
+            message: "Ready.".into(),
             photos_jobs: Vec::new(),
+            show_about: false,
         }
     }
 
@@ -313,151 +317,570 @@ impl eframe::App for App {
         };
         let busy = self.running.is_some();
 
-        egui::Panel::bottom("controls").show(root, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Format:");
-                egui::ComboBox::from_id_salt("preset")
-                    .selected_text(PRESETS[self.preset].name)
-                    .show_ui(ui, |ui| {
-                        for (i, p) in PRESETS.iter().enumerate() {
-                            ui.selectable_value(&mut self.preset, i, p.name)
-                                .on_hover_text(p.summary);
-                        }
-                    });
-                ui.label(
-                    egui::RichText::new(PRESETS[self.preset].summary)
-                        .small()
-                        .weak(),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("Save to:");
-                ui.monospace(self.out_dir.display().to_string());
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Change…"))
-                    .clicked()
-                {
-                    if let Some(d) = rfd::FileDialog::new()
-                        .set_directory(&self.out_dir)
-                        .pick_folder()
-                    {
-                        self.out_dir = d;
-                    }
-                }
-                if ui.button("Open").clicked() {
-                    let _ = std::fs::create_dir_all(&self.out_dir);
-                    open_in_file_manager(&self.out_dir);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.date_folders, "Sort into date folders");
-                ui.checkbox(&mut self.keep_hdr, "Keep HDR video");
-                egui::ComboBox::from_label("Slo-mo")
-                    .selected_text(slomo_label(self.slomo))
-                    .show_ui(ui, |ui| {
-                        for s in [SlowMo::Keep, SlowMo::Slow, SlowMo::Realtime] {
-                            ui.selectable_value(&mut self.slomo, s, slomo_label(s));
-                        }
-                    });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                let ready = self.items.iter().any(|i| i.kind.is_some());
-                if ui
-                    .add_enabled(!busy && ready, egui::Button::new("Convert"))
-                    .clicked()
-                {
-                    self.start(ctx);
-                }
-                if let Some((_, n, total)) = &self.running {
-                    ui.add(
-                        egui::ProgressBar::new(*n as f32 / (*total).max(1) as f32)
-                            .text(format!("{n}/{total}")),
-                    );
-                }
-                ui.label(&self.message);
-            });
-            ui.add_space(6.0);
-        });
+        let vis = root.visuals().clone();
+        let mut act: Option<Action> = None;
+        #[cfg(target_os = "macos")]
+        for a in macos::take_menu_actions() {
+            act = Action::from_tag(a).or(act);
+        }
+        if !cfg!(target_os = "macos") {
+            act = act.or_else(|| shortcut_action(ctx));
+        }
+        let ready = self.items.iter().any(|i| i.kind.is_some());
+        let photos = self
+            .items
+            .iter()
+            .filter(|i| i.kind == Some(MediaKind::Photo))
+            .count();
+        let videos = self
+            .items
+            .iter()
+            .filter(|i| i.kind == Some(MediaKind::Video))
+            .count();
 
-        egui::CentralPanel::default().show(root, |ui| {
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, egui::Button::new("Choose photos or videos…")).clicked() {
-                    if let Some(files) = rfd::FileDialog::new()
-                        .set_title("Choose photos or videos")
-                        .add_filter("Photos and videos", PICK_EXTS)
-                        .pick_files()
-                    {
-                        self.add_paths(files);
-                    }
-                }
-                if cfg!(target_os = "macos")
-                    && ui
-                        .add_enabled(!busy && self.photos_jobs.is_empty(), egui::Button::new("Add selected from Photos"))
-                        .on_hover_text("Select photos/videos in the Photos app, then click to import their originals")
-                        .clicked()
-                {
-                    self.fetch_from_photos(Vec::new());
-                }
-                if ui.add_enabled(!busy && !self.items.is_empty(), egui::Button::new("Clear")).clicked() {
-                    self.items.clear();
-                }
-                let photos = self.items.iter().filter(|i| i.kind == Some(MediaKind::Photo)).count();
-                let videos = self.items.iter().filter(|i| i.kind == Some(MediaKind::Video)).count();
-                ui.label(format!("{photos} photo(s), {videos} video(s)"));
-            });
-            ui.add_space(6.0);
-
-            let frame = egui::Frame::group(ui.style()).stroke(egui::Stroke::new(
-                if hovering { 3.0 } else { 1.0 },
-                if hovering { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.noninteractive.bg_stroke.color },
-            ));
-            frame.show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                if self.items.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.heading("Drop photos or videos here\n(from Photos, Finder or your file manager)");
-                    });
-                    return;
-                }
-                let mut remove = None;
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    egui::Grid::new("items").striped(true).num_columns(5).show(ui, |ui| {
-                        for (idx, item) in self.items.iter().enumerate() {
-                            ui.label(match item.kind {
-                                Some(MediaKind::Photo) => "📷 Photo",
-                                Some(MediaKind::Video) => "🎬 Video",
-                                None => "⚠ Unknown",
-                            });
-                            ui.label(item.path.file_name().unwrap_or_default().to_string_lossy())
-                                .on_hover_text(item.path.display().to_string());
-                            ui.label(self.target_label(item));
-                            match &item.status {
-                                Status::Queued if busy => ui.spinner(),
-                                Status::Queued => ui.label(""),
-                                Status::Done(dst) => {
-                                    let r = ui.link("✔ Done");
-                                    if r.clicked() {
-                                        open_in_file_manager(dst.parent().unwrap_or(&self.out_dir));
-                                    }
-                                    r
+        // ---- header: logo, title, toolbar (and the in-window menu on Linux) ----
+        egui::Panel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(vis.window_fill)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .stroke(vis.widgets.noninteractive.bg_stroke),
+            )
+            .show(root, |ui| {
+                if !cfg!(target_os = "macos") {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        ui.menu_button("File", |ui| {
+                            for (a, label) in [
+                                (Action::AddFiles, "Add Files…  Ctrl+O"),
+                                (Action::ChooseOut, "Choose Output Folder…"),
+                                (Action::RevealOut, "Show Output Folder  Ctrl+Shift+O"),
+                                (Action::Convert, "Convert  Ctrl+Enter"),
+                                (Action::Clear, "Clear List"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    act = Some(a);
+                                    ui.close();
                                 }
-                                Status::Failed(e) => ui.colored_label(ui.visuals().error_fg_color, "✖ Failed").on_hover_text(e),
-                            };
-                            if ui.add_enabled(!busy, egui::Button::new("✕").small()).clicked() {
-                                remove = Some(idx);
                             }
-                            ui.end_row();
+                            ui.separator();
+                            if ui.button("Quit  Ctrl+Q").clicked() {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.menu_button("Help", |ui| {
+                            for (a, label) in [
+                                (Action::Help, "FrameFerry Help"),
+                                (Action::Issues, "Report an Issue…"),
+                                (Action::About, "About FrameFerry"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    act = Some(a);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    theme::logo(ui);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(egui::RichText::new("FrameFerry").size(19.0).strong());
+                        ui.label(
+                            egui::RichText::new("Photos & iPhone media → editor-ready files")
+                                .small()
+                                .weak(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy && !self.items.is_empty(), egui::Button::new("Clear"))
+                            .clicked()
+                        {
+                            act = Some(Action::Clear);
+                        }
+                        if cfg!(target_os = "macos")
+                            && ui
+                                .add_enabled(
+                                    !busy && self.photos_jobs.is_empty(),
+                                    egui::Button::new("📷  Add from Photos"),
+                                )
+                                .on_hover_text("Select items in the Photos app, then click to import their originals")
+                                .clicked()
+                        {
+                            act = Some(Action::AddFromPhotos);
+                        }
+                        if ui
+                            .add_enabled(!busy, theme::primary("＋  Add Files…"))
+                            .clicked()
+                        {
+                            act = Some(Action::AddFiles);
                         }
                     });
                 });
-                if let Some(i) = remove {
-                    self.items.remove(i);
-                }
             });
-        });
+
+        // ---- status bar: progress, message, Convert ----
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(vis.window_fill)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .stroke(vis.widgets.noninteractive.bg_stroke),
+            )
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some((_, n, total)) = &self.running {
+                        ui.add(
+                            egui::ProgressBar::new(*n as f32 / (*total).max(1) as f32)
+                                .desired_width(200.0)
+                                .fill(theme::ACCENT)
+                                .text(format!("{n} of {total}")),
+                        );
+                    } else if !self.photos_jobs.is_empty() {
+                        ui.spinner();
+                    }
+                    ui.label(egui::RichText::new(&self.message).weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let todo = self
+                            .items
+                            .iter()
+                            .filter(|i| i.kind.is_some() && !matches!(i.status, Status::Done(_)))
+                            .count();
+                        let label = if busy {
+                            "Converting…".to_string()
+                        } else if todo == 0 {
+                            "Convert".to_string()
+                        } else {
+                            format!("Convert {todo} item{}", if todo == 1 { "" } else { "s" })
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy && ready,
+                                theme::primary(&label).min_size(egui::vec2(170.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            act = Some(Action::Convert);
+                        }
+                    });
+                });
+            });
+
+        // ---- settings sidebar ----
+        egui::Panel::right("settings")
+            .resizable(false)
+            .exact_size(270.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(vis.panel_fill)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(root, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    theme::card(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::section_title(ui, "Output format");
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("preset")
+                                .width(ui.available_width())
+                                .selected_text(PRESETS[self.preset].name)
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in PRESETS.iter().enumerate() {
+                                        ui.selectable_value(&mut self.preset, i, p.name)
+                                            .on_hover_text(p.summary);
+                                    }
+                                });
+                        });
+                        ui.label(
+                            egui::RichText::new(PRESETS[self.preset].summary)
+                                .small()
+                                .weak(),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    theme::card(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::section_title(ui, "Save to");
+                        let shown = self
+                            .out_dir
+                            .strip_prefix(
+                                std::env::var_os("HOME")
+                                    .map(PathBuf::from)
+                                    .unwrap_or_default(),
+                            )
+                            .map(|p| format!("~/{}", p.display()))
+                            .unwrap_or_else(|_| self.out_dir.display().to_string());
+                        ui.add(egui::Label::new(egui::RichText::new(shown).monospace()).truncate())
+                            .on_hover_text(self.out_dir.display().to_string());
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Change…"))
+                                .clicked()
+                            {
+                                act = Some(Action::ChooseOut);
+                            }
+                            if ui.button("Show in Finder").clicked() {
+                                act = Some(Action::RevealOut);
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    theme::card(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::section_title(ui, "Options");
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.checkbox(&mut self.date_folders, "Sort into date folders");
+                            ui.checkbox(&mut self.keep_hdr, "Keep HDR video");
+                            ui.label(egui::RichText::new("Slo-mo clips").small().weak());
+                            egui::ComboBox::from_id_salt("slomo")
+                                .width(ui.available_width())
+                                .selected_text(slomo_label(self.slomo))
+                                .show_ui(ui, |ui| {
+                                    for s in [SlowMo::Keep, SlowMo::Slow, SlowMo::Realtime] {
+                                        ui.selectable_value(&mut self.slomo, s, slomo_label(s));
+                                    }
+                                });
+                        });
+                    });
+                });
+            });
+
+        // ---- queue ----
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(vis.panel_fill)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(root, |ui| {
+                if !self.items.is_empty() {
+                    ui.horizontal(|ui| {
+                        theme::section_title(ui, "Queue");
+                        if photos > 0 {
+                            theme::pill(
+                                ui,
+                                &format!("📷 {photos} photo{}", if photos == 1 { "" } else { "s" }),
+                                theme::GREEN,
+                            );
+                        }
+                        if videos > 0 {
+                            theme::pill(
+                                ui,
+                                &format!("🎬 {videos} video{}", if videos == 1 { "" } else { "s" }),
+                                theme::PURPLE,
+                            );
+                        }
+                        let done = self
+                            .items
+                            .iter()
+                            .filter(|i| matches!(i.status, Status::Done(_)))
+                            .count();
+                        if done > 0 {
+                            theme::pill(ui, &format!("✔ {done} done"), theme::ACCENT);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                let stroke = if hovering {
+                    egui::Stroke::new(2.0, theme::ACCENT)
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke
+                };
+                let zone = egui::Frame::new()
+                    .fill(if hovering {
+                        theme::ACCENT.gamma_multiply(0.08)
+                    } else {
+                        ui.visuals().extreme_bg_color
+                    })
+                    .stroke(stroke)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(10));
+                zone.show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    if self.items.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((ui.available_height() / 2.0 - 110.0).max(10.0));
+                            ui.label(egui::RichText::new("🎬  📷").size(42.0));
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Drop photos or videos here")
+                                    .size(20.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Drag straight from Photos, Finder or your file manager",
+                                )
+                                .weak(),
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                let w = if cfg!(target_os = "macos") {
+                                    320.0
+                                } else {
+                                    150.0
+                                };
+                                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                                if ui
+                                    .add_enabled(!busy, theme::primary("＋  Add Files…"))
+                                    .clicked()
+                                {
+                                    act = Some(Action::AddFiles);
+                                }
+                                if cfg!(target_os = "macos")
+                                    && ui
+                                        .add_enabled(
+                                            self.photos_jobs.is_empty(),
+                                            egui::Button::new("📷  Add from Photos"),
+                                        )
+                                        .clicked()
+                                {
+                                    act = Some(Action::AddFromPhotos);
+                                }
+                            });
+                        });
+                        return;
+                    }
+                    let mut remove = None;
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (idx, item) in self.items.iter().enumerate() {
+                                theme::card(ui)
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            match item.kind {
+                                                Some(MediaKind::Photo) => {
+                                                    theme::pill(ui, "PHOTO", theme::GREEN)
+                                                }
+                                                Some(MediaKind::Video) => {
+                                                    theme::pill(ui, "VIDEO", theme::PURPLE)
+                                                }
+                                                None => theme::pill(ui, "UNKNOWN", theme::AMBER),
+                                            };
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            item.path
+                                                                .file_name()
+                                                                .unwrap_or_default()
+                                                                .to_string_lossy(),
+                                                        )
+                                                        .strong(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(item.path.display().to_string());
+                                                ui.label(
+                                                    egui::RichText::new(self.target_label(item))
+                                                        .small()
+                                                        .weak(),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !busy,
+                                                            egui::Button::new("✕").frame(false),
+                                                        )
+                                                        .on_hover_text("Remove from list")
+                                                        .clicked()
+                                                    {
+                                                        remove = Some(idx);
+                                                    }
+                                                    match &item.status {
+                                                        Status::Queued if busy => {
+                                                            ui.spinner();
+                                                        }
+                                                        Status::Queued => {
+                                                            theme::pill(
+                                                                ui,
+                                                                "Ready",
+                                                                ui.visuals().weak_text_color(),
+                                                            );
+                                                        }
+                                                        Status::Done(dst) => {
+                                                            let r = theme::pill(
+                                                                ui,
+                                                                "✔ Done — show",
+                                                                theme::GREEN,
+                                                            )
+                                                            .interact(egui::Sense::click())
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(
+                                                                dst.display().to_string(),
+                                                            );
+                                                            if r.clicked() {
+                                                                open_in_file_manager(
+                                                                    dst.parent()
+                                                                        .unwrap_or(&self.out_dir),
+                                                                );
+                                                            }
+                                                        }
+                                                        Status::Failed(e) => {
+                                                            theme::pill(ui, "✖ Failed", theme::RED)
+                                                                .on_hover_text(e);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if let Some(i) = remove {
+                        self.items.remove(i);
+                    }
+                });
+            });
+
+        if let Some(a) = act {
+            self.do_action(a, ctx);
+        }
+        self.about_window(ctx);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    AddFiles = 1,
+    AddFromPhotos,
+    ChooseOut,
+    RevealOut,
+    Convert,
+    Clear,
+    Help,
+    Issues,
+    About,
+    Quit,
+}
+
+impl Action {
+    pub fn from_tag(t: isize) -> Option<Self> {
+        use Action::*;
+        [
+            AddFiles,
+            AddFromPhotos,
+            ChooseOut,
+            RevealOut,
+            Convert,
+            Clear,
+            Help,
+            Issues,
+            About,
+            Quit,
+        ]
+        .into_iter()
+        .find(|a| *a as isize == t)
+    }
+}
+
+/// Keyboard shortcuts where there is no native menu to provide them (Linux).
+fn shortcut_action(ctx: &egui::Context) -> Option<Action> {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    let cmd = Modifiers::COMMAND;
+    ctx.input_mut(|i| {
+        if i.consume_shortcut(&KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::O)) {
+            Some(Action::RevealOut)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::O)) {
+            Some(Action::AddFiles)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Enter)) {
+            Some(Action::Convert)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Q)) {
+            Some(Action::Quit)
+        } else {
+            None
+        }
+    })
+}
+
+impl App {
+    fn do_action(&mut self, a: Action, ctx: &egui::Context) {
+        let busy = self.running.is_some();
+        match a {
+            Action::AddFiles if !busy => {
+                if let Some(files) = rfd::FileDialog::new()
+                    .set_title("Choose photos or videos")
+                    .add_filter("Photos and videos", PICK_EXTS)
+                    .pick_files()
+                {
+                    self.add_paths(files);
+                }
+            }
+            Action::AddFromPhotos if !busy && self.photos_jobs.is_empty() => {
+                self.fetch_from_photos(Vec::new())
+            }
+            Action::ChooseOut if !busy => {
+                if let Some(d) = rfd::FileDialog::new()
+                    .set_directory(&self.out_dir)
+                    .pick_folder()
+                {
+                    self.out_dir = d;
+                }
+            }
+            Action::RevealOut => {
+                let _ = std::fs::create_dir_all(&self.out_dir);
+                open_in_file_manager(&self.out_dir);
+            }
+            Action::Convert if !busy && self.items.iter().any(|i| i.kind.is_some()) => {
+                self.start(ctx)
+            }
+            Action::Clear if !busy => self.items.clear(),
+            Action::Help => open_url("https://github.com/drakeg/frameferry#readme"),
+            Action::Issues => open_url("https://github.com/drakeg/frameferry/issues/new"),
+            Action::About => self.show_about = true,
+            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("About FrameFerry")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    theme::logo(ui);
+                    ui.label(egui::RichText::new("FrameFerry").size(18.0).strong());
+                    ui.label(
+                        egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .weak(),
+                    );
+                    ui.label(env!("CARGO_PKG_DESCRIPTION"));
+                    ui.hyperlink_to(
+                        "github.com/drakeg/frameferry",
+                        "https://github.com/drakeg/frameferry",
+                    );
+                });
+            });
+        self.show_about = open;
+    }
+}
+
+fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener).arg(url).spawn();
 }
 
 fn slomo_label(s: SlowMo) -> &'static str {
@@ -477,8 +900,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FrameFerry")
-            .with_inner_size([760.0, 520.0])
-            .with_min_inner_size([560.0, 380.0])
+            .with_inner_size([1000.0, 660.0])
+            .with_min_inner_size([780.0, 500.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

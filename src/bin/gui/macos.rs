@@ -128,6 +128,7 @@ fn receive_promises(pasteboard: &NSPasteboard) -> bool {
 /// Make the app window's content view accept Photos file promises and file URLs.
 pub fn install(cc: &eframe::CreationContext<'_>) {
     let _ = CTX.set(cc.egui_ctx.clone());
+    install_menu();
     let Ok(handle) = cc.window_handle() else {
         return;
     };
@@ -173,5 +174,217 @@ pub fn install(cc: &eframe::CreationContext<'_>) {
         let mut types: Vec<Retained<NSString>> = promise_types.to_vec();
         types.push(NSPasteboardTypeFileURL.retain());
         view.registerForDraggedTypes(&NSArray::from_retained_slice(&types));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Native menu bar. winit only gives a bare app menu; we install a full one whose custom items
+// send `menuAction:` to a tiny target object. Their tags are `crate::Action` values.
+
+static MENU_ACTIONS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Menu commands chosen since the last call (as `Action` tags).
+pub fn take_menu_actions() -> Vec<isize> {
+    std::mem::take(&mut *MENU_ACTIONS.lock().unwrap())
+}
+
+extern "C-unwind" fn menu_action(_this: *mut AnyObject, _sel: Sel, sender: *mut AnyObject) {
+    let Some(sender) = (unsafe { sender.as_ref() }) else {
+        return;
+    };
+    let tag: isize = unsafe { msg_send![sender, tag] };
+    MENU_ACTIONS.lock().unwrap().push(tag);
+    repaint();
+}
+
+const CMD: usize = 1 << 20;
+const SHIFT: usize = 1 << 17;
+const OPT: usize = 1 << 19;
+const CTRL: usize = 1 << 18;
+
+fn class(name: &std::ffi::CStr) -> &'static AnyClass {
+    AnyClass::get(name).expect("AppKit class")
+}
+
+unsafe fn new_menu(title: &str) -> Retained<AnyObject> {
+    let m: Retained<AnyObject> = msg_send![class(c"NSMenu"), new];
+    let _: () = msg_send![&*m, setTitle: &*NSString::from_str(title)];
+    m
+}
+
+/// Add an item to `menu`. `target` None sends `action` up the responder chain (standard items).
+unsafe fn add_item(
+    menu: &AnyObject,
+    title: &str,
+    action: Sel,
+    key: &str,
+    mods: usize,
+    target: Option<&AnyObject>,
+    tag: isize,
+) {
+    let it: Retained<AnyObject> = msg_send![class(c"NSMenuItem"), new];
+    let _: () = msg_send![&*it, setTitle: &*NSString::from_str(title)];
+    let _: () = msg_send![&*it, setAction: action];
+    let _: () = msg_send![&*it, setKeyEquivalent: &*NSString::from_str(key)];
+    let _: () = msg_send![&*it, setKeyEquivalentModifierMask: mods];
+    let _: () = msg_send![&*it, setTarget: target];
+    let _: () = msg_send![&*it, setTag: tag];
+    let _: () = msg_send![menu, addItem: &*it];
+}
+
+unsafe fn add_sep(menu: &AnyObject) {
+    let sep: Retained<AnyObject> = msg_send![class(c"NSMenuItem"), separatorItem];
+    let _: () = msg_send![menu, addItem: &*sep];
+}
+
+/// Attach `sub` to the main menu bar under `title`.
+unsafe fn attach(bar: &AnyObject, title: &str, sub: &AnyObject) {
+    let it: Retained<AnyObject> = msg_send![class(c"NSMenuItem"), new];
+    let _: () = msg_send![&*it, setTitle: &*NSString::from_str(title)];
+    let _: () = msg_send![&*it, setSubmenu: sub];
+    let _: () = msg_send![bar, addItem: &*it];
+}
+
+pub fn install_menu() {
+    use crate::Action as A;
+    unsafe {
+        let mut b = objc2::runtime::ClassBuilder::new(c"FFMenuTarget", class(c"NSObject"))
+            .expect("FFMenuTarget registered once");
+        b.add_method(
+            sel!(menuAction:),
+            menu_action as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+        );
+        let cls = b.register();
+        let target: Retained<AnyObject> = msg_send![cls, new];
+        // The menu holds its target weakly; keep it alive for the app's lifetime.
+        let target: &'static AnyObject = &*Retained::into_raw(target);
+        let t = Some(target);
+        let act = sel!(menuAction:);
+
+        let bar = new_menu("");
+
+        let app = new_menu("FrameFerry");
+        add_item(
+            &app,
+            "About FrameFerry",
+            sel!(orderFrontStandardAboutPanel:),
+            "",
+            0,
+            None,
+            0,
+        );
+        add_sep(&app);
+        add_item(&app, "Hide FrameFerry", sel!(hide:), "h", CMD, None, 0);
+        add_item(
+            &app,
+            "Hide Others",
+            sel!(hideOtherApplications:),
+            "h",
+            CMD | OPT,
+            None,
+            0,
+        );
+        add_item(
+            &app,
+            "Show All",
+            sel!(unhideAllApplications:),
+            "",
+            0,
+            None,
+            0,
+        );
+        add_sep(&app);
+        add_item(&app, "Quit FrameFerry", sel!(terminate:), "q", CMD, None, 0);
+        attach(&bar, "FrameFerry", &app);
+
+        let file = new_menu("File");
+        add_item(&file, "Add Files…", act, "o", CMD, t, A::AddFiles as isize);
+        add_item(
+            &file,
+            "Add Selected from Photos",
+            act,
+            "i",
+            CMD | SHIFT,
+            t,
+            A::AddFromPhotos as isize,
+        );
+        add_sep(&file);
+        add_item(&file, "Convert", act, "\r", CMD, t, A::Convert as isize);
+        add_item(&file, "Clear List", act, "\u{8}", CMD, t, A::Clear as isize);
+        add_sep(&file);
+        add_item(
+            &file,
+            "Choose Output Folder…",
+            act,
+            "o",
+            CMD | OPT,
+            t,
+            A::ChooseOut as isize,
+        );
+        add_item(
+            &file,
+            "Show Output Folder in Finder",
+            act,
+            "o",
+            CMD | SHIFT,
+            t,
+            A::RevealOut as isize,
+        );
+        add_sep(&file);
+        add_item(
+            &file,
+            "Close Window",
+            sel!(performClose:),
+            "w",
+            CMD,
+            None,
+            0,
+        );
+        attach(&bar, "File", &file);
+
+        let view = new_menu("View");
+        add_item(
+            &view,
+            "Enter Full Screen",
+            sel!(toggleFullScreen:),
+            "f",
+            CMD | CTRL,
+            None,
+            0,
+        );
+        attach(&bar, "View", &view);
+
+        let window = new_menu("Window");
+        add_item(
+            &window,
+            "Minimize",
+            sel!(performMiniaturize:),
+            "m",
+            CMD,
+            None,
+            0,
+        );
+        add_item(&window, "Zoom", sel!(performZoom:), "", 0, None, 0);
+        add_sep(&window);
+        add_item(
+            &window,
+            "Bring All to Front",
+            sel!(arrangeInFront:),
+            "",
+            0,
+            None,
+            0,
+        );
+        attach(&bar, "Window", &window);
+
+        let help = new_menu("Help");
+        add_item(&help, "FrameFerry Help", act, "?", CMD, t, A::Help as isize);
+        add_item(&help, "Report an Issue…", act, "", 0, t, A::Issues as isize);
+        attach(&bar, "Help", &help);
+
+        let nsapp: Retained<AnyObject> = msg_send![class(c"NSApplication"), sharedApplication];
+        let _: () = msg_send![&*nsapp, setMainMenu: &*bar];
+        let _: () = msg_send![&*nsapp, setWindowsMenu: &*window];
+        let _: () = msg_send![&*nsapp, setHelpMenu: &*help];
     }
 }

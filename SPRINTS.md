@@ -79,6 +79,8 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 
 - [x] Flatpak: `io.github.drakeg.FrameFerry.yml` (freedesktop 24.08 + rust-stable, ffmpeg-full extension, libheif/libde265, exiftool, libgphoto2 + gphoto2, USB access), AppStream metainfo, `build.sh` (generates `cargo-sources.json`, builds and installs)
 - [x] GUI: items dragged from Photos (or paths inside a `.photoslibrary`) are swapped for their originals via Photos AppleScript export (`src/photos.rs`), so videos stay videos; new **Add selected from Photos** button imports the current Photos selection; `NSAppleEventsUsageDescription` added
+- [x] GUI redesign: theme (accent, rounded cards, follows light/dark), header toolbar with logo, settings sidebar, card rows with kind/status pills, empty-state drop zone, primary Convert button with count, About window
+- [x] Native macOS menu bar (App/File/View/Window/Help, ⌘O, ⇧⌘I, ⌘↩, ⌘⌫, ⌥⌘O, ⇧⌘O, ⌘?); in-window menu + Ctrl shortcuts on Linux
 - [x] Version 0.2.0; local `FrameFerry.app` (ad-hoc signed) built for testing
 - [ ] Verify the Flatpak build on a Linux box
 - [ ] Real-device results from `scripts/device-smoke.sh` (iPhone + iPad, macOS + Linux) — record below
