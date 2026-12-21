@@ -36,7 +36,7 @@ jobs:
           cp target/release/frameferry target/release/frameferry-gui README.md LICENSE "$D/"
           cp packaging/linux/frameferry.desktop packaging/linux/install.sh assets/icon.png "$D/"
           tar -czf "out/$D.tar.gz" -C . "$D"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.arch }}", path: out/* }
 
   appimage:
@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ env.TAG }}" }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: linux-x86_64, path: in }
       - name: Build AppImage
         run: |
@@ -61,7 +61,7 @@ jobs:
           curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "out/FrameFerry-$V-x86_64.AppImage"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with: { name: appimage, path: out/* }
 
   macos:
@@ -113,7 +113,7 @@ jobs:
           D="frameferry-$V-macos-universal"; mkdir -p "$D"
           cp dist/FrameFerry.app/Contents/Resources/bin/frameferry README.md LICENSE "$D/"
           tar -czf "out/$D.tar.gz" "$D"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with: { name: macos, path: out/* }
 
   publish:
@@ -124,7 +124,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ env.TAG }}" }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
       - name: Checksums
         run: cd dist && shasum -a 256 * > SHA256SUMS.txt && cat SHA256SUMS.txt
