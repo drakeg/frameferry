@@ -15,5 +15,7 @@
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPhotoLibraryUsageDescription</key><string>FrameFerry reads the photos and videos you drop or pick so it can convert them.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>FrameFerry asks Photos to export the original photos and videos you drag in or select.</string>
 </dict>
 </plist>

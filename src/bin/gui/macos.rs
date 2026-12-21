@@ -60,7 +60,7 @@ extern "C-unwind" fn perform_drag(_this: &AnyObject, _sel: Sel, sender: &AnyObje
     let pasteboard: Retained<NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
 
     // File promises first. Photos also puts file URLs on the pasteboard, but for a video those
-    // point at a JPEG preview inside the library, so using them turned every video into a still.
+    // point at a JPEG preview inside the library; those are swapped for originals in add_paths.
     if receive_promises(&pasteboard) {
         return Bool::YES;
     }
@@ -72,10 +72,9 @@ extern "C-unwind" fn perform_drag(_this: &AnyObject, _sel: Sel, sender: &AnyObje
     if let Some(objects) = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) } {
         for obj in objects.iter() {
             if let Some(path) = obj.downcast_ref::<NSURL>().and_then(|u| u.to_file_path()) {
-                if !frameferry::sources::inside_photos_library(&path) {
-                    push(path);
-                    got_files = true;
-                }
+                // Paths inside the Photos library are previews; the app swaps them for originals.
+                push(path);
+                got_files = true;
             }
         }
     }

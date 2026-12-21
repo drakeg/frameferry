@@ -78,7 +78,7 @@ Batch 1 (PR `feat/sprint-3`, stacked on `feat/sprint-2-batch-2`):
 Batch 2 (PR `feat/sprint-3-batch-2`):
 
 - [x] Flatpak: `io.github.drakeg.FrameFerry.yml` (freedesktop 24.08 + rust-stable, ffmpeg-full extension, libheif/libde265, exiftool, libgphoto2 + gphoto2, USB access), AppStream metainfo, `build.sh` (generates `cargo-sources.json`, builds and installs)
-- [x] GUI: refuse paths inside a `.photoslibrary` (Photos derivatives: a dragged video showed up as its JPEG preview and was converted to a still); only file promises or exported files are queued
+- [x] GUI: items dragged from Photos (or paths inside a `.photoslibrary`) are swapped for their originals via Photos AppleScript export (`src/photos.rs`), so videos stay videos; new **Add selected from Photos** button imports the current Photos selection; `NSAppleEventsUsageDescription` added
 - [x] Version 0.2.0; local `FrameFerry.app` (ad-hoc signed) built for testing
 - [ ] Verify the Flatpak build on a Linux box
 - [ ] Real-device results from `scripts/device-smoke.sh` (iPhone + iPad, macOS + Linux) — record below

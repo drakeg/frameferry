@@ -44,6 +44,7 @@ struct App {
     slomo: SlowMo,
     running: Option<(Receiver<Msg>, usize, usize)>, // (events, finished, total)
     message: String,
+    photos_jobs: Vec<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -72,6 +73,7 @@ impl App {
             slomo: SlowMo::Keep,
             running: None,
             message: "Drop photos or videos here, or click Choose…".into(),
+            photos_jobs: Vec::new(),
         }
     }
 
@@ -85,12 +87,16 @@ impl App {
 
     fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut added = 0;
-        let mut skipped = 0;
+        let mut photo_ids: Vec<String> = Vec::new();
         for p in paths {
-            // Files inside a Photos library are previews/derivatives (a video shows up as a JPEG
-            // thumbnail), never the original. Only file promises or exported files are trusted.
+            // Photos hands out previews from inside its library (a video arrives as a JPEG);
+            // ask Photos for the original instead.
             if sources::inside_photos_library(&p) {
-                skipped += 1;
+                if let Some(id) = frameferry::photos::asset_uuid(&p) {
+                    if !photo_ids.contains(&id) {
+                        photo_ids.push(id);
+                    }
+                }
                 continue;
             }
             let files = if p.is_dir() {
@@ -111,11 +117,46 @@ impl App {
                 });
             }
         }
-        self.message = if skipped > 0 {
-            format!("Added {added} item(s). Skipped {skipped} Photos library preview(s): drag from Photos again or export the originals.")
+        self.message = format!("Added {added} item(s).");
+        if !photo_ids.is_empty() {
+            self.fetch_from_photos(photo_ids);
+        }
+    }
+
+    /// Export originals from Photos in the background (empty `ids` = current Photos selection).
+    fn fetch_from_photos(&mut self, ids: Vec<String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let n = ids.len();
+        std::thread::spawn(move || {
+            let r = frameferry::photos::temp_dest()
+                .and_then(|d| frameferry::photos::export_originals(&ids, &d))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(r);
+        });
+        self.photos_jobs.push(rx);
+        self.message = if n == 0 {
+            "Getting the selected items' originals from Photos…".into()
         } else {
-            format!("Added {added} item(s).")
+            format!("Getting {n} original(s) from Photos…")
         };
+    }
+
+    fn poll_photos(&mut self) {
+        let mut done = Vec::new();
+        self.photos_jobs.retain(|rx| match rx.try_recv() {
+            Ok(r) => {
+                done.push(r);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for r in done {
+            match r {
+                Ok(files) => self.add_paths(files),
+                Err(e) => self.message = e,
+            }
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -242,6 +283,10 @@ impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.poll();
+        self.poll_photos();
+        if !self.photos_jobs.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -346,6 +391,14 @@ impl eframe::App for App {
                     {
                         self.add_paths(files);
                     }
+                }
+                if cfg!(target_os = "macos")
+                    && ui
+                        .add_enabled(!busy && self.photos_jobs.is_empty(), egui::Button::new("Add selected from Photos"))
+                        .on_hover_text("Select photos/videos in the Photos app, then click to import their originals")
+                        .clicked()
+                {
+                    self.fetch_from_photos(Vec::new());
                 }
                 if ui.add_enabled(!busy && !self.items.is_empty(), egui::Button::new("Clear")).clicked() {
                     self.items.clear();
