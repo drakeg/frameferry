@@ -793,6 +793,173 @@ fn misnamed_video_is_converted_as_video() {
     assert!(has_audio(&out.join("IMG_0009.mp4")));
 }
 
+/// `convert SRC -o OUT ...extra`, asserting success; returns the JSON report.
+fn convert_json(src: &Path, out: &Path, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec![
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ];
+    args.extend(["--json", "-"]);
+    args.extend(extra);
+    let o = ff(&args);
+    assert!(
+        o.status.success(),
+        "{extra:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    report(&o)
+}
+
+#[test]
+fn shorts_and_compat_presets() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("in");
+    std::fs::create_dir(&src).unwrap();
+    make_clip(&src.join("a.MOV"), true);
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=4400x2200:r=120:d=0.1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(src.join("big.MOV")),
+    );
+    for (preset, name, w, h, fps) in [
+        ("shorts", "a.mp4", 1080, 1920, "30/1"),
+        ("compat", "a.mp4", 322, 240, "30/1"),
+        ("compat", "big.mp4", 3840, 1920, "60/1"),
+    ] {
+        let out = d.path().join(preset);
+        convert_json(&src, &out, &["-p", preset]);
+        let v = video_stream(&out.join(name));
+        assert_eq!(v["codec_name"], "h264");
+        assert_eq!(
+            (v["width"].as_i64(), v["height"].as_i64()),
+            (Some(w), Some(h)),
+            "{preset} {name}"
+        );
+        assert_eq!(v["r_frame_rate"], fps, "{preset} {name}");
+        assert_ne!(v["color_transfer"], "arib-std-b67");
+        assert_eq!(has_audio(&out.join(name)), name == "a.mp4");
+        assert_eq!(
+            streams(&out.join("a.mp4"))["streams"][1]["codec_name"],
+            "aac"
+        );
+    }
+}
+
+#[test]
+fn proxies_are_added_later_and_incremental() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1920x1080:r=30:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(src.join("c.MOV")),
+    );
+    let master = out.join("c.mov");
+    convert_json(&src, &out, &["-p", "prores"]);
+    let before = std::fs::read(&master).unwrap();
+    // asking for proxies later only makes the proxy
+    let r = convert_json(&src, &out, &["-p", "prores", "--proxies"]);
+    assert_eq!(r["summary"]["converted"], 1);
+    assert_eq!(before, std::fs::read(&master).unwrap());
+    let proxy = out.join("Proxy/c.mp4");
+    let v = video_stream(&proxy);
+    assert_eq!(
+        (v["width"].as_i64(), v["height"].as_i64()),
+        (Some(960), Some(540))
+    );
+    assert_eq!(v["nb_frames"], video_stream(&master)["nb_frames"]);
+    assert!(has_audio(&proxy));
+    let r = convert_json(&src, &out, &["-p", "prores", "--proxies"]);
+    assert_eq!(r["summary"]["skipped"], 1);
+    // a proxy FrameFerry didn't make is left alone
+    let out2 = d.path().join("out2");
+    std::fs::create_dir_all(out2.join("Proxy")).unwrap();
+    std::fs::write(out2.join("Proxy/c.mp4"), b"mine").unwrap();
+    convert_json(&src, &out2, &["--proxies", "--force"]);
+    assert_eq!(std::fs::read(out2.join("Proxy/c.mp4")).unwrap(), b"mine");
+}
+
+#[test]
+fn converting_into_the_source_folder_keeps_originals() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let clip = d.path().join("clip.mp4");
+    make_clip(&clip, false);
+    let before = std::fs::read(&clip).unwrap();
+    let r = convert_json(d.path(), d.path(), &["--proxies"]);
+    assert_eq!(r["summary"]["converted"], 1);
+    assert_eq!(before, std::fs::read(&clip).unwrap());
+    assert!(d.path().join("clip_1.mp4").exists());
+    // outputs and proxies are not picked up as new sources, and --force reuses the same name
+    for extra in [&["--proxies"][..], &["--proxies", "--force"][..]] {
+        let r = convert_json(d.path(), d.path(), extra);
+        assert_eq!(r["files"].as_array().unwrap().len(), 1, "{extra:?}");
+    }
+    assert!(!d.path().join("clip_2.mp4").exists());
+    assert_eq!(before, std::fs::read(&clip).unwrap());
+}
+
+#[test]
+fn hardware_encoder_or_fallback() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("in");
+    std::fs::create_dir(&src).unwrap();
+    make_clip(&src.join("a.MOV"), false);
+    for enc in ["auto", "nvenc", "vaapi", "videotoolbox"] {
+        let out = d.path().join(enc);
+        convert_json(&src, &out, &["--encoder", enc]);
+        let v = video_stream(&out.join("a.mp4"));
+        assert_eq!(v["codec_name"], "h264", "{enc}");
+        assert!(has_audio(&out.join("a.mp4")));
+    }
+}
+
 /// Sprint 2 acceptance: a 500-item library converts with no failures and re-runs fully incremental.
 #[test]
 #[ignore = "slow; run with: cargo test --release --test cli -- --ignored"]

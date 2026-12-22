@@ -1,6 +1,7 @@
 //! Plan and run conversions, with a manifest so repeat runs only do new files.
 
-use crate::presets::Preset;
+use crate::encoder::Encoder;
+use crate::presets::{Frame, Preset};
 use crate::probe::{probe, Rate, VideoInfo};
 use crate::sources::{ext_of, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
@@ -10,9 +11,10 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// RAW and animations go through untouched.
 const COPY_IMAGE_EXTS: &[&str] = &["dng", "gif"];
@@ -87,6 +89,12 @@ pub struct Options {
     pub slomo: SlowMo,
     /// Copy EXIF/GPS/dates onto converted files with exiftool when it is installed.
     pub metadata: bool,
+    /// Also write a small H.264 proxy of every video into a `Proxy` folder next to it.
+    pub proxies: bool,
+    /// Encoder for the H.264 presets.
+    pub encoder: Encoder,
+    /// Set to stop: the running conversions are killed and nothing new starts.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Options {
@@ -101,7 +109,16 @@ impl Options {
             force: false,
             slomo: SlowMo::Keep,
             metadata: true,
+            proxies: false,
+            encoder: Encoder::Software,
+            cancel: None,
         }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
     }
 }
 
@@ -130,6 +147,7 @@ pub struct FileResult {
     pub outcome: Outcome,
     pub error: Option<String>,
     pub warning: Option<String>,
+    pub proxy: Option<PathBuf>,
     pub seconds: f64,
 }
 
@@ -140,6 +158,7 @@ pub struct Report {
     pub failed: Vec<(PathBuf, String)>,
     pub files: Vec<FileResult>,
     pub warnings: Vec<String>,
+    pub cancelled: bool,
     pub seconds: f64,
 }
 
@@ -157,6 +176,7 @@ impl Report {
                     "status": format!("{:?}", f.outcome).to_lowercase(),
                     "error": f.error,
                     "warning": f.warning,
+                    "proxy": f.proxy.as_ref().map(|p| p.to_string_lossy()),
                     "seconds": (f.seconds * 1000.0).round() / 1000.0,
                 })
             })
@@ -256,20 +276,78 @@ fn dest_dir(src: &Path, root: &Path, opts: &Options) -> Result<PathBuf> {
     })
 }
 
+/// Manifest entry that records which source produced an output file.
+fn owner_key(rel: &Path) -> String {
+    format!("out:{}", rel.to_string_lossy())
+}
+
+fn owns(manifest: &Map<String, Value>, out_dir: &Path, dst: &Path, key: &str) -> bool {
+    let rel = dst.strip_prefix(out_dir).unwrap_or(dst);
+    match manifest.get(&owner_key(rel)).and_then(Value::as_str) {
+        Some(k) => k == key,
+        // manifests written before 0.3 only map source -> output
+        None => manifest.get(key).and_then(Value::as_str) == Some(&*rel.to_string_lossy()),
+    }
+}
+
+/// Leave out files FrameFerry itself wrote to `out_dir`, so converting into (or below) the source
+/// folder doesn't convert the results again on the next run.
+pub fn without_outputs(files: Vec<PathBuf>, out_dir: &Path) -> Vec<PathBuf> {
+    let made: HashSet<PathBuf> = load_manifest(out_dir)
+        .iter()
+        .filter_map(|(k, v)| match k.strip_prefix("out:") {
+            Some(rel) => Some(rel),
+            None => v.as_str(),
+        })
+        .filter_map(|rel| out_dir.join(rel).canonicalize().ok())
+        .collect();
+    if made.is_empty() {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|f| !f.canonicalize().is_ok_and(|c| made.contains(&c)))
+        .collect()
+}
+
+/// Decide every output path. Never picks a source file or a file FrameFerry didn't make from the
+/// same source: those get a `_1`, `_2`, ... name instead.
 pub fn plan(files: &[PathBuf], root: &Path, opts: &Options) -> Result<Vec<Job>> {
-    let mut taken = HashSet::new();
+    let manifest = load_manifest(&opts.out_dir);
+    let sources: HashSet<PathBuf> = files.iter().filter_map(|f| f.canonicalize().ok()).collect();
+    // lower-cased: macOS file systems usually ignore case
+    let mut taken: HashSet<String> = HashSet::new();
     let mut jobs = Vec::with_capacity(files.len());
     for src in files {
         let (ext, kind) = target(src, opts.preset)?;
         let folder = dest_dir(src, root, opts)?;
         let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-        let mut dst = folder.join(format!("{stem}{ext}"));
-        let mut n = 1;
-        while !taken.insert(dst.clone()) {
-            dst = folder.join(format!("{stem}_{n}{ext}"));
-            n += 1;
-        }
         let key = format!("{}:{}", opts.preset.name, fingerprint(src)?);
+        let here = src.canonicalize().ok();
+        let mut n = 0;
+        let dst = loop {
+            let dst = folder.join(if n == 0 {
+                format!("{stem}{ext}")
+            } else {
+                format!("{stem}_{n}{ext}")
+            });
+            n += 1;
+            let low = dst.to_string_lossy().to_lowercase();
+            if taken.contains(&low) {
+                continue;
+            }
+            if dst.symlink_metadata().is_ok() {
+                let real = dst.canonicalize().ok();
+                // a plain copy onto itself is already where it belongs (run() skips it)
+                let in_place = kind == Kind::Copy && real.is_some() && real == here;
+                let is_source = real.is_some_and(|r| sources.contains(&r));
+                if !in_place && (is_source || !owns(&manifest, &opts.out_dir, &dst, &key)) {
+                    continue;
+                }
+            }
+            taken.insert(low);
+            break dst;
+        };
         jobs.push(Job {
             src: src.clone(),
             dst,
@@ -281,20 +359,36 @@ pub fn plan(files: &[PathBuf], root: &Path, opts: &Options) -> Result<Vec<Job>> 
 }
 
 /// Output frame rate and, for baked-in slow motion, the PTS stretch factor.
-pub fn output_rate(info: &VideoInfo, slomo: SlowMo) -> (Rate, Option<f64>) {
+pub fn output_rate(info: &VideoInfo, slomo: SlowMo, max_fps: Option<u32>) -> (Rate, Option<f64>) {
     if info.fps.as_f64() <= HIGH_FPS {
         return (info.fps, None);
     }
     match slomo {
-        SlowMo::Keep => (info.fps, None),
+        SlowMo::Keep => match max_fps {
+            Some(m) if info.fps.as_f64() > f64::from(m) => (Rate(m, 1), None),
+            _ => (info.fps, None),
+        },
         SlowMo::Slow => (Rate(30, 1), Some(info.fps.as_f64() / 30.0)),
         SlowMo::Realtime => (Rate(60, 1), None),
     }
 }
 
-pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -> Command {
+/// `encoder` must be a resolved one; it only applies to presets that use libx264.
+pub fn video_command(
+    src: &Path,
+    tmp: &Path,
+    info: &VideoInfo,
+    opts: &Options,
+    encoder: Encoder,
+) -> Command {
     let p = opts.preset;
-    let (fps, stretch) = output_rate(info, opts.slomo);
+    // 10-bit HDR can't go through the 8-bit hardware path
+    let hw = if uses_x264(p) && !(info.hdr && opts.keep_hdr) {
+        encoder
+    } else {
+        Encoder::Software
+    };
+    let (fps, stretch) = output_rate(info, opts.slomo, p.max_fps);
     let mut filters: Vec<String> = vec![];
     if info.hdr && !opts.keep_hdr {
         filters.push(tonemap_filter().into());
@@ -302,9 +396,14 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     if let Some(f) = stretch {
         filters.push(format!("setpts={f:.6}*PTS"));
     }
-    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+    filters.push(p.frame.filter());
+    if let Some(f) = hw.filter() {
+        filters.push(f.into());
+    }
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(hw.input_args())
+        .arg("-i")
         .arg(src);
     cmd.args(["-map", &format!("0:{}", info.index)]);
     if stretch.is_none() {
@@ -312,8 +411,8 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     }
     cmd.args(["-vf", &filters.join(",")]);
     cmd.args(["-fps_mode", "cfr", "-r", &fps.to_string()])
-        .args(p.video_args);
-    if let Some(fmt) = p.pix_fmt {
+        .args(hw.video_args().unwrap_or(p.video_args));
+    if let Some(fmt) = p.pix_fmt.filter(|_| hw.filter().is_none()) {
         cmd.args(["-pix_fmt", fmt]);
     }
     if info.hdr && opts.keep_hdr {
@@ -324,6 +423,44 @@ pub fn video_command(src: &Path, tmp: &Path, info: &VideoInfo, opts: &Options) -
     }
     cmd.args(["-map_metadata", "0"]).args(p.container_args);
     cmd.args(["-f", if p.video_ext == ".mp4" { "mp4" } else { "mov" }])
+        .arg(tmp);
+    cmd
+}
+
+pub fn uses_x264(p: &Preset) -> bool {
+    p.video_args.contains(&"libx264")
+}
+
+/// Longest side of an edit proxy.
+const PROXY_SIDE: u32 = 960;
+
+/// `Proxy/<same name>.mp4` next to the full-size file.
+pub fn proxy_path(master: &Path) -> PathBuf {
+    let name = master.file_stem().unwrap_or_default().to_string_lossy();
+    master
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join("Proxy")
+        .join(format!("{name}.mp4"))
+}
+
+/// Small H.264 file with the same timing as `master`, with frequent keyframes for smooth scrubbing.
+pub fn proxy_command(master: &Path, tmp: &Path, info: &VideoInfo) -> Command {
+    let mut filters = vec![];
+    if info.hdr {
+        filters.push(tonemap_filter().to_string());
+    }
+    filters.push(Frame::MaxSide(PROXY_SIDE).filter());
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(master)
+        .args(["-map", &format!("0:{}", info.index), "-map", "0:a:0?"])
+        .args(["-vf", &filters.join(",")])
+        .args(["-fps_mode", "cfr", "-r", &info.fps.to_string()])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "25"])
+        .args(["-g", "15", "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "aac", "-b:a", "128k", "-ar", "48000"])
+        .args(["-map_metadata", "0", "-movflags", "+faststart", "-f", "mp4"])
         .arg(tmp);
     cmd
 }
@@ -384,13 +521,39 @@ pub fn ffmpeg_image_command(src: &Path, tmp: &Path, target_ext: &str) -> Command
     cmd
 }
 
-fn run_tool(mut cmd: Command) -> Result<()> {
+fn run_tool(mut cmd: Command, opts: &Options) -> Result<()> {
     let name = cmd.get_program().to_string_lossy().into_owned();
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("{name} not found (run `frameferry doctor`)"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    // read stderr on its own thread so a chatty tool can't fill the pipe and hang
+    let mut pipe = child.stderr.take().context("no stderr")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+    let status = if opts.cancel.is_none() {
+        child.wait()?
+    } else {
+        loop {
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if opts.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("cancelled");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let stderr = reader.join().unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
         // sips ends with a "Try 'sips --help'" hint; report the line before it
         let line = err
             .lines()
@@ -437,13 +600,13 @@ pub fn exiftool_command(src: &Path, dst: &Path) -> Command {
 }
 
 /// Best-effort metadata copy; returns a warning instead of failing the file.
-fn copy_metadata(src: &Path, dst: &Path) -> Option<String> {
-    run_tool(exiftool_command(src, dst))
+fn copy_metadata(src: &Path, dst: &Path, opts: &Options) -> Option<String> {
+    run_tool(exiftool_command(src, dst), opts)
         .err()
         .map(|e| format!("metadata not copied: {e:#}"))
 }
 
-fn run_job(job: &Job, opts: &Options, exiftool: bool) -> Result<Option<String>> {
+fn run_job(job: &Job, opts: &Options, exiftool: bool, encoder: Encoder) -> Result<Option<String>> {
     let parent = job.dst.parent().context("bad destination")?;
     std::fs::create_dir_all(parent)?;
     let stem = job.dst.file_stem().unwrap_or_default().to_string_lossy();
@@ -462,12 +625,12 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool) -> Result<Option<String>> 
             Kind::Image => {
                 let cmd = image_command(&job.src, &tmp, &ext);
                 let via_sips = cmd.get_program() == "sips";
-                if let Err(e) = run_tool(cmd) {
+                if let Err(e) = run_tool(cmd, opts) {
                     // sips cannot read every TIFF/PNG variant (e.g. YCbCr TIFFs); ffmpeg can
                     if !via_sips {
                         return Err(e);
                     }
-                    run_tool(ffmpeg_image_command(&job.src, &tmp, &ext))
+                    run_tool(ffmpeg_image_command(&job.src, &tmp, &ext), opts)
                         .map_err(|f| anyhow::anyhow!("{e:#}; ffmpeg fallback: {f:#}"))?;
                 }
             }
@@ -476,11 +639,26 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool) -> Result<Option<String>> 
                 if info.dolby_vision {
                     notes.push(dolby_vision_note(&info, opts.keep_hdr));
                 }
-                run_tool(video_command(&job.src, &tmp, &info, opts))?
+                let soft = video_command(&job.src, &tmp, &info, opts, Encoder::Software);
+                if encoder == Encoder::Software || !uses_x264(opts.preset) {
+                    run_tool(soft, opts)?;
+                } else {
+                    let hard = video_command(&job.src, &tmp, &info, opts, encoder);
+                    if let Err(e) = run_tool(hard, opts) {
+                        if opts.cancelled() {
+                            return Err(e);
+                        }
+                        notes.push(format!(
+                            "{} encoding failed ({e:#}); used software",
+                            encoder.name()
+                        ));
+                        run_tool(soft, opts)?;
+                    }
+                }
             }
         }
         if job.kind != Kind::Copy && opts.metadata && exiftool {
-            notes.extend(copy_metadata(&job.src, &tmp));
+            notes.extend(copy_metadata(&job.src, &tmp, opts));
         }
         copy_times(&job.src, &tmp)?;
         std::fs::rename(&tmp, &job.dst)?;
@@ -488,6 +666,28 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool) -> Result<Option<String>> 
     })();
     let _ = std::fs::remove_file(&tmp);
     result
+}
+
+/// Write the edit proxy for a finished video (atomically, like every other output).
+fn make_proxy(master: &Path, proxy: &Path, opts: &Options) -> Result<()> {
+    let dir = proxy.parent().context("bad proxy path")?;
+    std::fs::create_dir_all(dir)?;
+    let stem = proxy.file_stem().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{stem}.part.mp4"));
+    let result = (|| {
+        let info = probe(master)?;
+        run_tool(proxy_command(master, &tmp, &info), opts)?;
+        copy_times(master, &tmp)?;
+        std::fs::rename(&tmp, proxy)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+/// Full-size files that need a proxy, each paired with where it goes.
+fn wanted_proxy(master: &Path, src: &Path, opts: &Options) -> Option<PathBuf> {
+    (opts.proxies && media_kind(src) == Some(MediaKind::Video)).then(|| proxy_path(master))
 }
 
 pub fn load_manifest(out_dir: &Path) -> Map<String, Value> {
@@ -546,17 +746,33 @@ pub fn print_event(e: Event) {
     }
 }
 
+/// Work left for one file.
+struct Task {
+    job: Job,
+    /// The full-size file is already there; only its proxy is missing.
+    proxy_only: bool,
+    proxy: Option<PathBuf>,
+}
+
 pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) -> Result<Report> {
     let started = Instant::now();
     let mut report = Report::default();
     let manifest = load_manifest(&opts.out_dir);
     let mut todo = vec![];
-    for job in jobs {
-        let done = manifest
+    for mut job in jobs {
+        let made = manifest
             .get(&job.key)
             .and_then(Value::as_str)
-            .is_some_and(|p| opts.out_dir.join(p).exists());
-        if done && !opts.force {
+            .map(|p| opts.out_dir.join(p))
+            .filter(|p| p.exists());
+        let in_place = job.src == job.dst || same_path(&job.src, &job.dst);
+        let done = in_place || (made.is_some() && !opts.force);
+        if done && !in_place {
+            job.dst = made.unwrap_or(job.dst);
+        }
+        let proxy = wanted_proxy(&job.dst, &job.src, opts);
+        let proxy_missing = proxy.as_ref().is_some_and(|p| !p.exists());
+        if done && !proxy_missing {
             report.files.push(FileResult {
                 src: job.src.clone(),
                 dst: job.dst,
@@ -564,15 +780,25 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                 outcome: Outcome::Skipped,
                 error: None,
                 warning: None,
+                proxy,
                 seconds: 0.0,
             });
             report.skipped.push(job.src);
         } else {
-            todo.push(job);
+            todo.push(Task {
+                job,
+                proxy_only: done,
+                proxy,
+            });
         }
     }
     let exiftool = opts.metadata && which("exiftool");
-    if opts.metadata && !exiftool && todo.iter().any(|j| j.kind != Kind::Copy) {
+    if opts.metadata
+        && !exiftool
+        && todo
+            .iter()
+            .any(|t| !t.proxy_only && t.job.kind != Kind::Copy)
+    {
         report.warnings.push(
             "exiftool not found: GPS/camera metadata may be incomplete on converted files \
              (install exiftool; see `frameferry doctor`)"
@@ -580,34 +806,97 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
         );
     }
     if opts.dry_run {
-        for j in todo {
+        for t in todo {
             report.files.push(FileResult {
-                src: j.src,
-                dst: j.dst,
-                kind: j.kind,
+                src: t.job.src,
+                dst: t.job.dst,
+                kind: t.job.kind,
                 outcome: Outcome::Planned,
                 error: None,
                 warning: None,
+                proxy: t.proxy,
                 seconds: 0.0,
             });
         }
         report.seconds = started.elapsed().as_secs_f64();
         return Ok(report);
     }
+    let encodes = uses_x264(opts.preset) && todo.iter().any(|t| t.job.kind == Kind::Video);
+    let (encoder, note) = if encodes {
+        opts.encoder.resolve()
+    } else {
+        (Encoder::Software, None)
+    };
+    report.warnings.extend(note);
     let total = todo.len();
     let queue = Mutex::new(todo.into_iter());
     let state = Mutex::new((report, manifest));
     std::thread::scope(|s| {
         for _ in 0..opts.jobs.clamp(1, 64) {
             s.spawn(|| loop {
-                let Some(job) = queue.lock().unwrap().next() else {
+                if opts.cancelled() {
+                    break;
+                }
+                let Some(Task {
+                    job,
+                    proxy_only,
+                    proxy,
+                }) = queue.lock().unwrap().next()
+                else {
                     break;
                 };
                 let t = Instant::now();
-                let res = run_job(&job, opts, exiftool);
+                let mut res = if proxy_only {
+                    Ok(None)
+                } else {
+                    run_job(&job, opts, exiftool, encoder)
+                };
+                if res.is_err() && opts.cancelled() {
+                    break; // not a failure: the user stopped it
+                }
+                let rel = |p: &Path| p.strip_prefix(&opts.out_dir).unwrap_or(p).to_path_buf();
+                if res.is_ok() && !proxy_only {
+                    // record the full-size file now: the proxy can take a while or be cancelled
+                    let mut guard = state.lock().unwrap();
+                    let manifest = &mut guard.1;
+                    let r = rel(&job.dst);
+                    manifest.insert(job.key.clone(), Value::from(r.to_string_lossy()));
+                    manifest.insert(owner_key(&r), Value::from(job.key.clone()));
+                    if let Err(e) = save_manifest(&opts.out_dir, manifest) {
+                        eprintln!("warning: could not save manifest: {e}");
+                    }
+                }
+                let mut made_proxy = None;
+                if let (Ok(note), Some(p)) = (&mut res, &proxy) {
+                    let key = format!("{}:proxy", job.key);
+                    let foreign =
+                        p.exists() && !owns(&state.lock().unwrap().1, &opts.out_dir, p, &key);
+                    let r = if foreign {
+                        Err(anyhow::anyhow!("{} already exists", p.display()))
+                    } else {
+                        make_proxy(&job.dst, p, opts)
+                    };
+                    match r {
+                        Ok(()) => {
+                            let mut guard = state.lock().unwrap();
+                            guard.1.insert(owner_key(&rel(p)), Value::from(key));
+                            if let Err(e) = save_manifest(&opts.out_dir, &guard.1) {
+                                eprintln!("warning: could not save manifest: {e}");
+                            }
+                            made_proxy = Some(p.clone());
+                        }
+                        Err(e) => {
+                            let e = format!("proxy not written: {e:#}");
+                            *note = Some(match note.take() {
+                                Some(n) => format!("{n}; {e}"),
+                                None => e,
+                            });
+                        }
+                    }
+                }
                 let seconds = t.elapsed().as_secs_f64();
                 let mut guard = state.lock().unwrap();
-                let (report, manifest) = &mut *guard;
+                let report = &mut guard.0;
                 let mut entry = FileResult {
                     src: job.src.clone(),
                     dst: job.dst.clone(),
@@ -615,16 +904,12 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                     outcome: Outcome::Converted,
                     error: None,
                     warning: None,
+                    proxy: made_proxy,
                     seconds,
                 };
                 let event = match res {
                     Ok(warning) => {
-                        let rel = job.dst.strip_prefix(&opts.out_dir).unwrap_or(&job.dst);
-                        manifest.insert(job.key.clone(), Value::from(rel.to_string_lossy()));
                         report.done.push(job.dst.clone());
-                        if let Err(e) = save_manifest(&opts.out_dir, manifest) {
-                            eprintln!("warning: could not save manifest: {e}");
-                        }
                         entry.warning.clone_from(&warning);
                         Event::Done {
                             src: job.src,
@@ -654,8 +939,13 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
         }
     });
     let mut report = state.into_inner().unwrap().0;
+    report.cancelled = opts.cancelled();
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 #[cfg(test)]
@@ -713,6 +1003,7 @@ mod tests {
             Path::new("o.mp4"),
             &info,
             &o,
+            Encoder::Software,
         ));
         let vf = &a[a.iter().position(|x| x == "-vf").unwrap() + 1];
         assert!(
@@ -726,6 +1017,7 @@ mod tests {
             Path::new("o.mp4"),
             &info,
             &o,
+            Encoder::Software,
         ));
         assert!(!a.iter().any(|x| x.contains(tonemap_filter())) && a.contains(&"bt2020".into()));
     }
@@ -757,16 +1049,32 @@ mod tests {
             ..Default::default()
         };
         let lo = VideoInfo::default();
-        assert_eq!(output_rate(&hi, SlowMo::Keep), (Rate(240, 1), None));
-        assert_eq!(output_rate(&hi, SlowMo::Slow), (Rate(30, 1), Some(8.0)));
-        assert_eq!(output_rate(&hi, SlowMo::Realtime), (Rate(60, 1), None));
-        assert_eq!(output_rate(&lo, SlowMo::Slow), (Rate(30, 1), None));
+        assert_eq!(output_rate(&hi, SlowMo::Keep, None), (Rate(240, 1), None));
+        assert_eq!(
+            output_rate(&hi, SlowMo::Slow, None),
+            (Rate(30, 1), Some(8.0))
+        );
+        assert_eq!(
+            output_rate(&hi, SlowMo::Realtime, None),
+            (Rate(60, 1), None)
+        );
+        assert_eq!(output_rate(&lo, SlowMo::Slow, None), (Rate(30, 1), None));
+        assert_eq!(
+            output_rate(&hi, SlowMo::Keep, Some(60)),
+            (Rate(60, 1), None)
+        );
         let mut o = opts("editor", Path::new("/o"), Layout::Flat);
         o.slomo = SlowMo::Slow;
-        let a: Vec<String> = video_command(Path::new("i.mov"), Path::new("o.mp4"), &hi, &o)
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let a: Vec<String> = video_command(
+            Path::new("i.mov"),
+            Path::new("o.mp4"),
+            &hi,
+            &o,
+            Encoder::Software,
+        )
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
         assert!(a.iter().any(|x| x.contains("setpts=8.000000*PTS")));
         assert!(!a.iter().any(|x| x == "0:a:0?" || x == "aac"));
     }
@@ -779,5 +1087,77 @@ mod tests {
             .collect();
         assert!(a.contains(&"-tagsFromFile".into()) && a.contains(&"--Orientation".into()));
         assert_eq!(a.last().unwrap(), "d.jpg");
+    }
+
+    #[test]
+    fn hardware_encoder_args() {
+        let mut o = opts("editor", Path::new("/o"), Layout::Flat);
+        let mut info = VideoInfo::default();
+        let args = |o: &Options, i: &VideoInfo| {
+            video_command(Path::new("i"), Path::new("t"), i, o, Encoder::Vaapi)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let a = args(&o, &info);
+        let at = |x: &str| a.iter().position(|y| y == x);
+        assert!(at("-vaapi_device") < at("-i") && at("h264_vaapi").is_some());
+        assert!(at("-pix_fmt").is_none() && a.iter().any(|x| x.ends_with("hwupload")));
+        info.hdr = true;
+        o.keep_hdr = true;
+        assert!(args(&o, &info).contains(&"libx264".into()));
+        let p = opts("prores", Path::new("/o"), Layout::Flat);
+        assert!(args(&p, &VideoInfo::default()).contains(&"prores_ks".into()));
+    }
+
+    #[test]
+    fn plan_never_targets_sources_or_foreign_files() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let clip = dir.join("clip.mp4");
+        let photo = dir.join("p.png");
+        // enough of an MP4 header to be sniffed as video
+        std::fs::write(&clip, b"\0\0\0\x18ftypisom\0\0\0\0isommp42").unwrap();
+        std::fs::write(&photo, b"\x89PNG\r\n\x1a\nxxxx").unwrap();
+        std::fs::write(dir.join("p.jpg"), b"someone else's file").unwrap();
+        let files = vec![clip.clone(), photo.clone()];
+        let jobs = plan(&files, dir, &opts("editor", dir, Layout::Flat)).unwrap();
+        assert_eq!(jobs[0].dst, dir.join("clip_1.mp4"));
+        assert_eq!(jobs[1].dst, dir.join("p_1.jpg"));
+        // plain copies into their own folder stay put and are skipped
+        let o = opts("original", dir, Layout::Flat);
+        let jobs = plan(&files, dir, &o).unwrap();
+        assert_eq!(jobs[0].dst, clip);
+        let r = run(jobs, &o, &|_| {}).unwrap();
+        assert_eq!((r.skipped.len(), r.done.len()), (2, 0));
+    }
+
+    #[test]
+    fn cancel_stops_before_the_next_file() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("a.jpg");
+        std::fs::write(&src, b"\xff\xd8\xff\xe0 jpeg").unwrap();
+        let out = d.path().join("out");
+        let mut o = opts("editor", &out, Layout::Flat);
+        o.cancel = Some(Arc::new(AtomicBool::new(true)));
+        let r = run(plan(&[src], d.path(), &o).unwrap(), &o, &|_| {}).unwrap();
+        assert!(r.cancelled && r.done.is_empty() && r.failed.is_empty());
+        assert!(!out.join("a.jpg").exists());
+    }
+
+    #[test]
+    fn cancel_kills_a_running_tool() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut o = opts("editor", Path::new("/o"), Layout::Flat);
+        o.cancel = Some(flag.clone());
+        let t = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let mut cmd = Command::new("sleep");
+        cmd.arg("20");
+        assert!(run_tool(cmd, &o).is_err());
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 }

@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use frameferry::convert::{self, Event, Layout, Options, SlowMo};
+use frameferry::encoder::{self, Encoder};
 use frameferry::{presets, sources};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -91,6 +92,12 @@ struct Common {
     /// Don't copy EXIF/GPS/camera metadata with exiftool
     #[arg(long)]
     no_metadata: bool,
+    /// Also write a small H.264 proxy of every video into a Proxy folder next to it
+    #[arg(long)]
+    proxies: bool,
+    /// H.264 encoder for the editor, compat and shorts presets
+    #[arg(long, value_enum, default_value = "software")]
+    encoder: Encoder,
     /// Write a JSON report of every file to PATH (`-` for stdout)
     #[arg(long, value_name = "PATH")]
     json: Option<PathBuf>,
@@ -175,7 +182,8 @@ fn bar(done: usize, total: usize, width: usize) -> String {
 }
 
 fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
-    let files = sources::filter_live_photos(sources::scan_folder(root), &c.live_photos);
+    let files = convert::without_outputs(sources::scan_folder(root), &c.out);
+    let files = sources::filter_live_photos(files, &c.live_photos);
     if files.is_empty() {
         println!("no photos or videos found in {}", root.display());
         return Ok(ExitCode::from(1));
@@ -188,6 +196,8 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
         force: c.force,
         slomo: c.slomo,
         metadata: !c.no_metadata,
+        proxies: c.proxies,
+        encoder: c.encoder,
         ..Options::new(presets::get(&c.preset)?, c.out.clone())
     };
     let progress = Progress::new(c);
@@ -332,6 +342,13 @@ fn doctor() -> ExitCode {
             "swscale (no zscale in this ffmpeg)"
         };
         println!("     HDR tone-mapping: {engine}");
+        println!(
+            "     hardware H.264 (--encoder auto): {}",
+            match encoder::detect() {
+                Encoder::Software => "none found, uses software",
+                e => e.name(),
+            }
+        );
     }
     check(
         "ifuse (iPhone/iPad as a mounted folder; alternative to gphoto2)",

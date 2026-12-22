@@ -1,5 +1,7 @@
 # Prioritized backlog
 
+Story IDs (E1.1 …) refer to [PLAN.md](PLAN.md).
+
 | Priority | Item | Target | Status |
 | --- | --- | --- | --- |
 | P0 | Folder / device / Photos sources | Sprint 1 | Implemented |
@@ -15,10 +17,18 @@
 | P1 | Copy GPS/creation date into video metadata reliably (exiftool fallback) | Sprint 2 | Implemented (use_metadata_tags + exiftool) |
 | P1 | `ifuse` mount source as an alternative to gphoto2 | Sprint 2 | Implemented (`--via ifuse`, `--mount`); needs a real-device run |
 | P1 | 500-item library run with no failures | Sprint 2 | Implemented (synthetic stress test in CI) |
-| P2 | Proxy generation (low-res edit proxies alongside masters) | Future | Backlog |
-| P2 | Hardware encoders (VideoToolbox, VAAPI/NVENC) for faster H.264/HEVC | Future | Backlog |
-| P2 | Homebrew tap, release binaries via GitHub Actions, crates.io, AppImage/Flatpak | Sprint 3 | Implemented except Flatpak; needs secrets + tap repo |
+| P0 | Never overwrite originals or unrelated files (E3.1) | Sprint 4 | Implemented |
+| P2 | Proxy generation (E2.5) | Sprint 4 | Implemented |
+| P2 | Hardware H.264 encoders: VideoToolbox, VAAPI, NVENC (E2.6) | Sprint 4 | Implemented; real-hardware runs pending |
+| P2 | Hardware HEVC output | Future | Backlog |
+| P2 | Homebrew tap, release binaries via GitHub Actions, crates.io, AppImage/Flatpak | Sprint 3 | Implemented; Flatpak build unverified; needs secrets + tap repo |
 | P2 | GUI front-end | Sprint 3 | Done (desktop app, Sprint 1–2) |
-| P2 | Editor-specific presets (e.g. Filmora/CapCut 4K60 caps, vertical Shorts) | Future | Backlog |
+| P2 | 4K60 cap and vertical Shorts presets (E2.3, E2.4) | Sprint 4 | Implemented |
+| P1 | Stop button and remembered settings (E3.2, E4.2) | Sprint 4 | Implemented |
+| P1 | Thumbnails and per-file progress (E4.3) | Sprint 5 | Ready |
+| P1 | Free disk space check (E3.3) | Sprint 5 | Ready |
+| P2 | `--verify` for copies (E3.4) | Sprint 5 | Ready |
+| P2 | Device browser, trimming, name templates (E1.3, E2.7) | Sprint 6 | Backlog |
+| P2 | Accessibility, non-Apple cameras (E4.4, E1.4) | Sprint 7 | Backlog |
 
 Prioritization: P0 blocks a usable MVP; P1 improves reliability; P2 optional enhancements. A backlog entry is not evidence that the work is done.

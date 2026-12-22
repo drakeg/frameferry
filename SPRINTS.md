@@ -1,5 +1,7 @@
 # Product vision and sprint plan
 
+Epics, stories, roadmap and definition of done are in [PLAN.md](PLAN.md).
+
 **Vision:** The fastest free way for creators on macOS and Linux to get iPhone/iPad/Photos media into any video editor without codec, frame-rate or HDR problems.
 
 Sprints are large batches: build a lot, test, fix, then the next batch. Each sprint records goal, deliverables, acceptance and outcome.
@@ -86,6 +88,8 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 - [ ] Real-device results from `scripts/device-smoke.sh` (iPhone + iPad, macOS + Linux) — record below
 - [ ] Release test tag — blocked on `drakeg/homebrew-tap` + secrets (see batch 1)
 
+> The GUI and Photos items above were pushed after PR #13 had merged and landed in PR #14.
+
 ### GUI test pass (2026-12-21, macOS, Photos library)
 
 - [x] Menu bar present: FrameFerry / File / View / Window / Help
@@ -100,3 +104,31 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 | Date | Host | Device | Result | Notes |
 |------|------|--------|--------|-------|
 | _pending_ | | | | |
+
+## Sprint 4 — Safe and fast (2026-12-22)
+
+**Goal:** No way to lose an original, faster conversions, and output for Shorts and slower computers.
+
+- [x] Outputs never replace a source or a file FrameFerry didn't make: they get a `_1` name (before this, converting `clip.mp4` into its own folder overwrote the original)
+- [x] Converting into or below the source folder no longer re-converts earlier results
+- [x] `--proxies` / **Make edit proxies**: 960 px H.264 in `Proxy/`; can be added to an earlier run without redoing it
+- [x] `--encoder software|auto|videotoolbox|nvenc|vaapi` / **Hardware encoding**: tested with a real encode first, falls back to software per file; `doctor` shows what was found
+- [x] New presets: `shorts` (1080x1920, blurred background) and `compat` (max 4K, 60 fps)
+- [x] App: Stop button, remembered settings, drops accepted during a run, duplicates compared by contents, old Photos exports cleaned from the temp folder after a day
+- [x] Full project plan (PLAN.md)
+- [ ] Hardware encoding on a real Mac, NVIDIA and Intel/AMD machine
+- [ ] Manual app check on macOS: Stop, settings after restart, drag from Photos
+
+**Acceptance:** originals byte-identical after converting into their own folder; proxy frame count equals the full-size file; every `--encoder` value gives a valid file on a machine without that hardware.
+
+## Sprint 5 — First public release (next)
+
+**Goal:** Someone else can install FrameFerry and import from their phone.
+
+- [ ] Thumbnails and per-file progress in the app (E4.3)
+- [ ] Free disk space check (E3.3) and `--verify` (E3.4)
+- [ ] Flatpak build verified in CI or on a Linux box (E5.4)
+- [ ] Device smoke runs recorded (owner)
+- [ ] Homebrew tap, secrets and first tag (owner)
+
+**Acceptance:** clean-machine install on both OSes; at least one recorded iPhone run per OS.
