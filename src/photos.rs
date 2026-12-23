@@ -5,6 +5,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const SCRIPT: &str = r#"
 on run argv
@@ -45,10 +46,32 @@ pub fn asset_uuid(p: &Path) -> Option<String> {
     ok.then(|| id.to_ascii_uppercase())
 }
 
+fn exports_dir() -> PathBuf {
+    std::env::temp_dir().join("frameferry-photos")
+}
+
+/// Delete exports from earlier sessions: these are FrameFerry's own temp copies, never the library.
+pub fn remove_stale_exports() {
+    remove_older_than(&exports_dir(), Duration::from_secs(24 * 3600));
+}
+
+fn remove_older_than(dir: &Path, age: Duration) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // file_type() doesn't follow links, so only real folders made here are removed
+        let old = e.file_type().is_ok_and(|t| t.is_dir())
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d > age));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// A fresh temp folder for one export.
 pub fn temp_dest() -> Result<PathBuf> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f").to_string();
-    let dest = std::env::temp_dir().join("frameferry-photos").join(stamp);
+    let dest = exports_dir().join(stamp);
     std::fs::create_dir_all(&dest)?;
     Ok(dest)
 }
@@ -138,6 +161,19 @@ mod tests {
             ["C1E607FC-8EFA-4BBE-96F0-D2C3E1BCCC96/L0/001", "AA11/L0/001"]
         );
         assert!(parse_selection("").is_empty());
+    }
+
+    #[test]
+    fn stale_exports_are_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let export = d.path().join("20260101");
+        std::fs::create_dir(&export).unwrap();
+        std::fs::write(export.join("a.mov"), b"x").unwrap();
+        remove_older_than(d.path(), Duration::from_secs(3600));
+        assert!(export.exists());
+        std::thread::sleep(Duration::from_millis(30));
+        remove_older_than(d.path(), Duration::from_millis(1));
+        assert!(!export.exists());
     }
 
     #[test]

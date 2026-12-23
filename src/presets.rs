@@ -16,6 +16,38 @@ pub struct Preset {
     /// Still-image extension; `None` copies stills unchanged.
     pub image_ext: Option<&'static str>,
     pub copy_video: bool,
+    pub frame: Frame,
+    /// Highest output frame rate; slo-mo clips above it are capped.
+    pub max_fps: Option<u32>,
+}
+
+/// How the picture is fitted into the output frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    /// Keep the source size.
+    Source,
+    /// Shrink so the longer side is at most this many pixels; never enlarge.
+    MaxSide(u32),
+    /// Exactly this size: the whole picture, over a blurred copy of itself where it doesn't fill.
+    Fill(u32, u32),
+}
+
+impl Frame {
+    /// ffmpeg filter chain; always ends in even dimensions.
+    pub fn filter(self) -> String {
+        match self {
+            Frame::Source => "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            Frame::MaxSide(m) => {
+                let k = format!("min(1\\,{m}/max(iw\\,ih))");
+                format!("scale=trunc(iw*{k}/2)*2:trunc(ih*{k}/2)*2")
+            }
+            Frame::Fill(w, h) => format!(
+                "split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},\
+                 boxblur=24:2[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];\
+                 [bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+            ),
+        }
+    }
 }
 
 pub const PRESETS: &[Preset] = &[
@@ -29,6 +61,8 @@ pub const PRESETS: &[Preset] = &[
         container_args: &["-movflags", "+faststart+use_metadata_tags"],
         image_ext: Some(".jpg"),
         copy_video: false,
+        frame: Frame::Source,
+        max_fps: None,
     },
     Preset {
         name: "prores",
@@ -40,6 +74,8 @@ pub const PRESETS: &[Preset] = &[
         container_args: &["-movflags", "use_metadata_tags"],
         image_ext: Some(".tif"),
         copy_video: false,
+        frame: Frame::Source,
+        max_fps: None,
     },
     Preset {
         name: "dnxhr",
@@ -51,6 +87,34 @@ pub const PRESETS: &[Preset] = &[
         container_args: &["-movflags", "use_metadata_tags"],
         image_ext: Some(".png"),
         copy_video: false,
+        frame: Frame::Source,
+        max_fps: None,
+    },
+    Preset {
+        name: "compat",
+        summary: "Like editor, capped at 4K and 60 fps for lighter editors and older computers.",
+        video_ext: ".mp4",
+        video_args: &["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-profile:v", "high"],
+        audio_args: &["-c:a", "aac", "-b:a", "256k", "-ar", "48000"],
+        pix_fmt: Some("yuv420p"),
+        container_args: &["-movflags", "+faststart+use_metadata_tags"],
+        image_ext: Some(".jpg"),
+        copy_video: false,
+        frame: Frame::MaxSide(3840),
+        max_fps: Some(60),
+    },
+    Preset {
+        name: "shorts",
+        summary: "Vertical 1080x1920 H.264 for Shorts, Reels and TikTok; landscape clips get a blurred background.",
+        video_ext: ".mp4",
+        video_args: &["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-profile:v", "high"],
+        audio_args: &["-c:a", "aac", "-b:a", "256k", "-ar", "48000"],
+        pix_fmt: Some("yuv420p"),
+        container_args: &["-movflags", "+faststart+use_metadata_tags"],
+        image_ext: Some(".jpg"),
+        copy_video: false,
+        frame: Frame::Fill(1080, 1920),
+        max_fps: Some(60),
     },
     Preset {
         name: "original",
@@ -62,6 +126,8 @@ pub const PRESETS: &[Preset] = &[
         container_args: &[],
         image_ext: None,
         copy_video: true,
+        frame: Frame::Source,
+        max_fps: None,
     },
 ];
 

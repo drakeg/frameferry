@@ -13,11 +13,12 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 ## Features
 
 - **Three sources:** a USB-connected iPhone/iPad (`device`), the macOS Photos app including iCloud originals (`photos`), or any folder — AirDrop, Image Capture, a mounted phone or a backup (`convert`).
-- **Editor presets:** `editor` (H.264/AAC MP4 + JPEG — Filmora, CapCut, iMovie, Premiere, Final Cut, Shotcut, Kdenlive), `prores` (ProRes 422 HQ + TIFF), `dnxhr` (DNxHR HQ + PCM + PNG — DaVinci Resolve on Linux), `original` (plain copy).
+- **Editor presets:** `editor` (H.264/AAC MP4 + JPEG — Filmora, CapCut, iMovie, Premiere, Final Cut, Shotcut, Kdenlive), `prores` (ProRes 422 HQ + TIFF), `dnxhr` (DNxHR HQ + PCM + PNG — DaVinci Resolve on Linux), `compat` (like `editor`, max 4K/60), `shorts` (vertical 1080x1920 for Shorts/Reels/TikTok, blurred background behind landscape clips), `original` (plain copy).
 - **Fixes the iPhone quirks:** constant frame rate, HDR→SDR tone-mapping (or `--keep-hdr`), rotation, even dimensions, HEIC → JPEG/TIFF/PNG (via `sips` on macOS with an ffmpeg fallback, `heif-convert` or ffmpeg on Linux). Photo vs. video is decided by file contents, so a clip with the wrong extension is still treated as video.
 - **Dolby Vision and Cinematic clips:** Dolby Vision is detected; re-encoding keeps the HLG/HDR10 base layer (tone-mapped or `--keep-hdr`) and the report warns that the Dolby Vision layer was dropped — use `-p original` to keep it. Cinematic-mode clips convert their main picture track; the depth/disparity track is left out.
 - **Live Photos:** keep both parts, only the still, or only the motion clip.
-- **Incremental and safe:** originals are never changed; a manifest skips anything already converted; outputs are written atomically.
+- **Edit proxies:** `--proxies` adds a small H.264 copy of every video in a `Proxy` folder next to it.
+- **Incremental and safe:** originals and files FrameFerry didn't make are never overwritten; a manifest skips anything already converted; outputs are written atomically.
 - **Layouts:** mirror source folders, flat, or `YYYY/YYYY-MM-DD`.
 
 ## Desktop app
@@ -26,7 +27,7 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 frameferry-gui
 ```
 
-Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), or click **Choose photos or videos…** (on macOS the picker's sidebar includes your Photos library). Each item is detected as a photo or video by its contents, shown with the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
+Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), click **Add Files…**, or on macOS select items in Photos and click **Add from Photos**. Each item is detected as a photo or video by its contents, shown with the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
 
 ### App bundle (macOS) and menu entry (Linux)
 
@@ -86,6 +87,7 @@ Add `--dry-run` to preview, `-j 4` for more parallel work, `--force` to redo fil
 
 - **Progress and reports:** a progress bar shows on the terminal (`--no-progress` for one line per file). `--json report.json` writes every file's source, destination, status, error/warning and time; `--json -` prints it to stdout.
 - **Slo-mo (120/240 fps):** `--slomo keep` (default) keeps the high frame rate so your editor can slow it down; `--slomo slow` bakes in slow motion at 30 fps (every frame kept, audio dropped); `--slomo realtime` plays at normal speed capped at 60 fps.
+- **Hardware encoding:** `--encoder auto` uses VideoToolbox, NVENC or VAAPI for the H.264 presets when it really works on your computer, and software otherwise. The default is `software` (best quality for the size).
 - **Metadata:** dates, GPS and camera tags are carried over by ffmpeg/sips, then copied again with [exiftool](https://exiftool.org) when it is installed (`brew install exiftool` / `sudo apt install libimage-exiftool-perl`), so locations survive HEIC→JPEG/TIFF and MOV→MP4/ProRes. Orientation is left to the converter. `--no-metadata` skips the exiftool step.
 
 **iPhone tip:** for full-quality originals, set *Settings → Photos → Transfer to Mac or PC → Keep Originals*.
@@ -103,4 +105,4 @@ CI runs on Ubuntu and macOS, plus the Docker suite and CodeQL.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [SPRINTS.md](SPRINTS.md) and [BACKLOG.md](BACKLOG.md). Licensed under [MIT](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [PLAN.md](PLAN.md), [SPRINTS.md](SPRINTS.md) and [BACKLOG.md](BACKLOG.md). Licensed under [MIT](LICENSE).

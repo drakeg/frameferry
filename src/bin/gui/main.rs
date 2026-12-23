@@ -7,10 +7,14 @@ mod theme;
 
 use eframe::egui;
 use frameferry::convert::{self, Event, Kind, Layout, Options, SlowMo};
+use frameferry::encoder::Encoder;
 use frameferry::presets::PRESETS;
+use frameferry::settings::{self, Settings};
 use frameferry::sources::{self, media_kind, MediaKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 
 const PICK_EXTS: &[&str] = &[
     "heic", "heif", "jpg", "jpeg", "png", "dng", "tif", "tiff", "gif", "webp", "mov", "mp4", "m4v",
@@ -32,7 +36,7 @@ enum Status {
 
 enum Msg {
     Progress(Event),
-    Finished { skipped: usize },
+    Finished { cancelled: bool },
     Error(String),
 }
 
@@ -47,6 +51,10 @@ struct App {
     message: String,
     photos_jobs: Vec<std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     show_about: bool,
+    proxies: bool,
+    hardware: bool,
+    cancel: Arc<AtomicBool>,
+    saved: Settings,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -67,17 +75,47 @@ impl App {
         macos::install(cc);
         theme::apply(&cc.egui_ctx);
         let _ = cc;
+        // originals exported from Photos in earlier sessions
+        std::thread::spawn(frameferry::photos::remove_stale_exports);
+        let s = settings::default_path()
+            .map(|p| Settings::load(&p))
+            .unwrap_or_default();
         Self {
             items: vec![],
-            preset: 0,
-            out_dir: default_out_dir(),
-            date_folders: false,
-            keep_hdr: false,
-            slomo: SlowMo::Keep,
+            preset: PRESETS.iter().position(|p| p.name == s.preset).unwrap_or(0),
+            out_dir: s.out_dir.clone().unwrap_or_else(default_out_dir),
+            date_folders: s.date_folders,
+            keep_hdr: s.keep_hdr,
+            slomo: s.slomo,
             running: None,
             message: "Ready.".into(),
             photos_jobs: Vec::new(),
             show_about: false,
+            proxies: s.proxies,
+            hardware: s.hardware,
+            cancel: Arc::default(),
+            saved: s,
+        }
+    }
+
+    /// Remember the options as soon as they change.
+    fn save_settings(&mut self) {
+        let now = Settings {
+            preset: PRESETS[self.preset].name.into(),
+            out_dir: (self.out_dir != default_out_dir()).then(|| self.out_dir.clone()),
+            date_folders: self.date_folders,
+            keep_hdr: self.keep_hdr,
+            slomo: self.slomo,
+            proxies: self.proxies,
+            hardware: self.hardware,
+        };
+        if now != self.saved {
+            if let Some(p) = settings::default_path() {
+                if let Err(e) = now.save(&p) {
+                    self.message = format!("Couldn't save settings: {e}");
+                }
+            }
+            self.saved = now;
         }
     }
 
@@ -93,6 +131,7 @@ impl App {
         let mut added = 0;
         let mut photo_ids: Vec<String> = Vec::new();
         let mut dupes = 0;
+        let mut unknown = 0;
         for p in paths {
             // Photos hands out previews from inside its library (a video arrives as a JPEG);
             // ask Photos for the original instead.
@@ -101,6 +140,8 @@ impl App {
                     if !photo_ids.contains(&id) {
                         photo_ids.push(id);
                     }
+                } else {
+                    unknown += 1;
                 }
                 continue;
             }
@@ -132,6 +173,11 @@ impl App {
         } else {
             format!("Added {added} item(s).")
         };
+        if unknown > 0 {
+            self.message += &format!(
+                " Skipped {unknown} file(s) inside the Photos library; use Add from Photos instead."
+            );
+        }
         if !photo_ids.is_empty() {
             self.fetch_from_photos(photo_ids);
         }
@@ -184,6 +230,7 @@ impl App {
             self.message = "Nothing to convert.".into();
             return;
         }
+        self.cancel = Arc::default();
         let opts = Options {
             layout: if self.date_folders {
                 Layout::Date
@@ -194,6 +241,13 @@ impl App {
             jobs: std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1)),
             force: true, // the user picked these explicitly
             slomo: self.slomo,
+            proxies: self.proxies,
+            encoder: if self.hardware {
+                Encoder::Auto
+            } else {
+                Encoder::Software
+            },
+            cancel: Some(self.cancel.clone()),
             ..Options::new(&PRESETS[self.preset], self.out_dir.clone())
         };
         let (tx, rx) = channel();
@@ -210,7 +264,7 @@ impl App {
                 .and_then(|jobs| convert::run(jobs, &opts, &|e| send(Msg::Progress(e))))
             {
                 Ok(r) => send(Msg::Finished {
-                    skipped: r.skipped.len(),
+                    cancelled: r.cancelled,
                 }),
                 Err(e) => send(Msg::Error(format!("{e:#}"))),
             }
@@ -253,15 +307,19 @@ impl App {
                         i.status = Status::Failed(error);
                     }
                 }
-                Msg::Finished { skipped } => {
+                Msg::Finished { cancelled } => {
                     let failed = self
                         .items
                         .iter()
                         .filter(|i| matches!(i.status, Status::Failed(_)))
                         .count();
-                    self.message = format!(
-                        "Finished {finished} of {total}: {failed} failed, {skipped} skipped."
-                    );
+                    self.message = if cancelled {
+                        format!("Stopped after {finished} of {total}.")
+                    } else if failed > 0 {
+                        format!("Finished {total}: {failed} failed.")
+                    } else {
+                        format!("Finished {total} of {total}.")
+                    };
                     done_running = true;
                 }
                 Msg::Error(e) => {
@@ -312,7 +370,7 @@ impl eframe::App for App {
         });
         #[cfg(target_os = "macos")]
         dropped.extend(macos::take_drops());
-        if !dropped.is_empty() && self.running.is_none() {
+        if !dropped.is_empty() {
             self.add_paths(dropped);
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty()) || {
@@ -465,6 +523,16 @@ impl eframe::App for App {
                         } else {
                             format!("Convert {todo} item{}", if todo == 1 { "" } else { "s" })
                         };
+                        if busy {
+                            let stopping = self.cancel.load(Ordering::Relaxed);
+                            let label = if stopping { "Stopping…" } else { "Stop" };
+                            if ui
+                                .add_enabled(!stopping, egui::Button::new(label))
+                                .clicked()
+                            {
+                                self.cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
                         if ui
                             .add_enabled(
                                 !busy && ready,
@@ -531,7 +599,7 @@ impl eframe::App for App {
                             {
                                 act = Some(Action::ChooseOut);
                             }
-                            if ui.button("Show in Finder").clicked() {
+                            if ui.button(if cfg!(target_os = "macos") {"Show in Finder"} else {"Open folder"}).clicked() {
                                 act = Some(Action::RevealOut);
                             }
                         });
@@ -543,6 +611,10 @@ impl eframe::App for App {
                         ui.add_enabled_ui(!busy, |ui| {
                             ui.checkbox(&mut self.date_folders, "Sort into date folders");
                             ui.checkbox(&mut self.keep_hdr, "Keep HDR video");
+                            ui.checkbox(&mut self.proxies, "Make edit proxies")
+                                .on_hover_text("Also writes a small copy of every video into a Proxy folder, for smooth editing on slower computers");
+                            ui.checkbox(&mut self.hardware, "Hardware encoding")
+                                .on_hover_text("Faster H.264 when this computer supports it; files can be a little larger");
                             ui.label(egui::RichText::new("Slo-mo clips").small().weak());
                             egui::ComboBox::from_id_salt("slomo")
                                 .width(ui.available_width())
@@ -762,6 +834,7 @@ impl eframe::App for App {
             self.do_action(a, ctx);
         }
         self.about_window(ctx);
+        self.save_settings();
     }
 }
 
@@ -899,13 +972,10 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new(opener).arg(url).spawn();
 }
 
-/// Same name and size: the same Photos item exported twice lands in different temp folders.
+/// Same name and contents: the same Photos item exported twice lands in different temp folders.
 fn same_file(a: &Path, b: &Path) -> bool {
     a.file_name() == b.file_name()
-        && match (std::fs::metadata(a), std::fs::metadata(b)) {
-            (Ok(x), Ok(y)) => x.len() == y.len(),
-            _ => false,
-        }
+        && matches!((convert::fingerprint(a), convert::fingerprint(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 fn slomo_label(s: SlowMo) -> &'static str {
