@@ -49,6 +49,8 @@ pub struct VideoInfo {
     pub dv_profile: Option<u64>,
     /// Video tracks besides the main one (Cinematic disparity/depth tracks).
     pub aux_video: usize,
+    /// Length in seconds.
+    pub duration: Option<f64>,
 }
 
 impl Default for VideoInfo {
@@ -64,6 +66,7 @@ impl Default for VideoInfo {
             dolby_vision: false,
             dv_profile: None,
             aux_video: 0,
+            duration: None,
         }
     }
 }
@@ -109,6 +112,13 @@ pub fn parse(data: &Value) -> VideoInfo {
     };
     info.aux_video = videos.len() - 1;
     info.index = s["index"].as_u64().map_or(pos, |i| i as usize);
+    let seconds = |v: &Value| {
+        v["duration"]
+            .as_str()
+            .and_then(|d| d.parse::<f64>().ok())
+            .filter(|d| *d > 0.0)
+    };
+    info.duration = seconds(s).or_else(|| seconds(&data["format"]));
     info.width = s["width"].as_u64().unwrap_or(0) as u32;
     info.height = s["height"].as_u64().unwrap_or(0) as u32;
     let avg = parse_rate(s.get("avg_frame_rate"));
@@ -139,7 +149,8 @@ pub fn parse(data: &Value) -> VideoInfo {
 
 pub fn probe(path: &Path) -> Result<VideoInfo> {
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-print_format", "json", "-show_streams"])
+        .args(["-v", "error", "-print_format", "json"])
+        .args(["-show_streams", "-show_format"])
         .arg(path)
         .output()
         .context("ffprobe not found; install ffmpeg (run `frameferry doctor`)")?;
@@ -166,6 +177,20 @@ mod tests {
             (1920, true, true, true)
         );
         assert_eq!(info.fps, Rate(30000, 1001));
+    }
+
+    #[test]
+    fn duration_from_stream_or_container() {
+        let v = json!({"streams": [{"codec_type": "video", "duration": "2.5"}],
+                       "format": {"duration": "9.0"}});
+        assert_eq!(parse(&v).duration, Some(2.5));
+        let v = json!({"streams": [{"codec_type": "video", "duration": "N/A"}],
+                       "format": {"duration": "9.0"}});
+        assert_eq!(parse(&v).duration, Some(9.0));
+        assert_eq!(
+            parse(&json!({"streams": [{"codec_type": "video"}]})).duration,
+            None
+        );
     }
 
     #[test]

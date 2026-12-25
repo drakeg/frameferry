@@ -18,6 +18,7 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 - **Dolby Vision and Cinematic clips:** Dolby Vision is detected; re-encoding keeps the HLG/HDR10 base layer (tone-mapped or `--keep-hdr`) and the report warns that the Dolby Vision layer was dropped — use `-p original` to keep it. Cinematic-mode clips convert their main picture track; the depth/disparity track is left out.
 - **Live Photos:** keep both parts, only the still, or only the motion clip.
 - **Edit proxies:** `--proxies` adds a small H.264 copy of every video in a `Proxy` folder next to it.
+- **Checked copies:** `--verify` compares every plain copy with its original by SHA-256, including copies from earlier runs.
 - **Incremental and safe:** originals and files FrameFerry didn't make are never overwritten; a manifest skips anything already converted; outputs are written atomically.
 - **Layouts:** mirror source folders, flat, or `YYYY/YYYY-MM-DD`.
 
@@ -27,7 +28,7 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 frameferry-gui
 ```
 
-Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), click **Add Files…**, or on macOS select items in Photos and click **Add from Photos**. Each item is detected as a photo or video by its contents, shown with the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
+Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), click **Add Files…**, or on macOS select items in Photos and click **Add from Photos**. Each item is detected as a photo or video by its contents, shown with a preview and the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
 
 ### App bundle (macOS) and menu entry (Linux)
 
@@ -85,9 +86,11 @@ frameferry presets   # list presets
 
 Add `--dry-run` to preview, `-j 4` for more parallel work, `--force` to redo files.
 
-- **Progress and reports:** a progress bar shows on the terminal (`--no-progress` for one line per file). `--json report.json` writes every file's source, destination, status, error/warning and time; `--json -` prints it to stdout.
+- **Progress and reports:** a progress bar shows on the terminal, including how far the current files are (`--no-progress` for one line per file). `--json report.json` writes every file's source, destination, status, checksum (with `--verify`), error/warning and time; `--json -` prints it to stdout.
 - **Slo-mo (120/240 fps):** `--slomo keep` (default) keeps the high frame rate so your editor can slow it down; `--slomo slow` bakes in slow motion at 30 fps (every frame kept, audio dropped); `--slomo realtime` plays at normal speed capped at 60 fps.
 - **Hardware encoding:** `--encoder auto` uses VideoToolbox, NVENC or VAAPI for the H.264 presets when it really works on your computer, and software otherwise. The default is `software` (best quality for the size).
+- **Verify copies:** `--verify` applies to files that are copied unchanged (everything with `-p original`; JPEG, DNG and GIF with the other presets). A new copy that doesn't match is discarded and reported. An earlier copy that no longer matches is reported and left alone; `--force` copies it again. Converted files can't be compared this way.
+- **Disk space:** before starting, FrameFerry estimates the size of the result and warns if it may not fit. The app asks before going on.
 - **Metadata:** dates, GPS and camera tags are carried over by ffmpeg/sips, then copied again with [exiftool](https://exiftool.org) when it is installed (`brew install exiftool` / `sudo apt install libimage-exiftool-perl`), so locations survive HEIC→JPEG/TIFF and MOV→MP4/ProRes. Orientation is left to the converter. `--no-metadata` skips the exiftool step.
 
 **iPhone tip:** for full-quality originals, set *Settings → Photos → Transfer to Mac or PC → Keep Originals*.
@@ -101,7 +104,7 @@ cargo test --release --test cli -- --ignored   # 500-item library stress run (~1
 docker compose run --rm test       # same suite in a Linux container (covers heif-convert)
 ```
 
-CI runs on Ubuntu and macOS, plus the Docker suite and CodeQL.
+CI runs on Ubuntu and macOS, plus the Docker suite, CodeQL, and a Flatpak build that converts files and opens the app inside the sandbox (`packaging/flatpak/build.sh`, then `packaging/flatpak/smoke.sh`).
 
 ## Contributing
 

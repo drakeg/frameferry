@@ -960,6 +960,125 @@ fn hardware_encoder_or_fallback() {
     }
 }
 
+#[test]
+fn verify_copies_and_spot_changes() {
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let mut data = b"GIF89a".to_vec();
+    data.resize(300_000, 7);
+    std::fs::write(src.join("a.gif"), &data).unwrap();
+    let r = convert_json(&src, &out, &["-p", "original", "--verify"]);
+    assert_eq!(r["summary"]["verified"], 1);
+    assert_eq!(r["files"][0]["sha256"].as_str().unwrap().len(), 64);
+    // a second run checks the earlier copy without writing it again
+    let r = convert_json(&src, &out, &["-p", "original", "--verify"]);
+    assert_eq!(r["summary"]["skipped"], 1);
+    assert_eq!(r["files"][0]["verified"], true);
+    // damage in the middle, where the manifest's quick fingerprint doesn't look
+    data[150_000] = 8;
+    std::fs::write(out.join("a.gif"), &data).unwrap();
+    let args = |extra| {
+        [
+            "convert",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "-p",
+            "original",
+            "--verify",
+            extra,
+        ]
+    };
+    let o = ff(&args("--no-progress"));
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no longer matches"));
+    assert_eq!(std::fs::read(out.join("a.gif")).unwrap(), data, "untouched");
+    assert!(ff(&args("--force")).status.success());
+    assert_eq!(std::fs::read(out.join("a.gif")).unwrap()[150_000], 7);
+}
+
+#[test]
+fn warns_when_the_disk_is_too_small() {
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("small.gif"), b"GIF89a").unwrap();
+    let r = convert_json(&src, &out, &["-p", "original", "--dry-run"]);
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 0);
+    // a sparse file: 15 TB long, using no space
+    let big = std::fs::File::create(src.join("big.gif")).unwrap();
+    if big.set_len(15_000_000_000_000).is_err() {
+        eprintln!("skipping: no huge sparse files on this file system");
+        return;
+    }
+    let r = convert_json(&src, &out, &["-p", "original", "--dry-run"]);
+    let w = r["warnings"][0].as_str().unwrap();
+    assert!(w.contains("may not fit") && w.contains("15.0 TB"), "{w}");
+}
+
+#[test]
+fn progress_events_reach_the_end() {
+    use frameferry::convert::{plan, run, Event, Options};
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let clip = d.path().join("a.MOV");
+    make_clip(&clip, false);
+    let mut o = Options::new(
+        frameferry::presets::get("editor").unwrap(),
+        d.path().join("out"),
+    );
+    o.proxies = true;
+    let seen = std::sync::Mutex::new(vec![]);
+    let jobs = plan(&[clip], d.path(), &o).unwrap();
+    run(jobs, &o, &|e| {
+        if let Event::Progress { fraction, .. } = e {
+            seen.lock().unwrap().push(fraction);
+        }
+    })
+    .unwrap();
+    let seen = seen.into_inner().unwrap();
+    assert!(seen.is_sorted() && seen[0] == 0.0, "{seen:?}");
+    assert!(seen.iter().any(|f| (0.5..=0.8).contains(f)), "{seen:?}");
+    assert!(*seen.last().unwrap() > 0.9, "{seen:?}");
+}
+
+#[test]
+fn thumbnails_of_photos_and_videos() {
+    use frameferry::sources::MediaKind;
+    use frameferry::thumbs::{thumbnail, SIDE};
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (sdr, hdr) = (d.path().join("a.MOV"), d.path().join("h.MOV"));
+    make_clip(&sdr, false);
+    make_clip(&hdr, true);
+    let png = d.path().join("red.png");
+    run_ok(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=red:s=640x320"])
+            .args(["-frames:v", "1"])
+            .arg(&png),
+    );
+    for (p, kind) in [
+        (&sdr, MediaKind::Video),
+        (&hdr, MediaKind::Video),
+        (&png, MediaKind::Photo),
+    ] {
+        let px = thumbnail(p, kind).unwrap();
+        assert_eq!(px.len(), SIDE * SIDE * 4, "{p:?}");
+        if kind == MediaKind::Photo {
+            assert!(px[0] > 200 && px[1] < 60 && px[2] < 60, "{:?}", &px[..4]);
+        }
+    }
+    let bad = d.path().join("bad.jpg");
+    std::fs::write(&bad, b"nope").unwrap();
+    assert!(thumbnail(&bad, MediaKind::Photo).is_err());
+}
+
 /// Sprint 2 acceptance: a 500-item library converts with no failures and re-runs fully incremental.
 #[test]
 #[ignore = "slow; run with: cargo test --release --test cli -- --ignored"]

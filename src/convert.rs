@@ -1,5 +1,6 @@
 //! Plan and run conversions, with a manifest so repeat runs only do new files.
 
+use crate::disk::{free_space, Space};
 use crate::encoder::Encoder;
 use crate::presets::{Frame, Preset};
 use crate::probe::{probe, Rate, VideoInfo};
@@ -9,7 +10,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +94,8 @@ pub struct Options {
     pub proxies: bool,
     /// Encoder for the H.264 presets.
     pub encoder: Encoder,
+    /// Compare SHA-256 checksums of plain copies with their originals, including earlier copies.
+    pub verify: bool,
     /// Set to stop: the running conversions are killed and nothing new starts.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -111,6 +114,7 @@ impl Options {
             metadata: true,
             proxies: false,
             encoder: Encoder::Software,
+            verify: false,
             cancel: None,
         }
     }
@@ -148,6 +152,8 @@ pub struct FileResult {
     pub error: Option<String>,
     pub warning: Option<String>,
     pub proxy: Option<PathBuf>,
+    /// Checksum shared by the original and its copy (`verify` only).
+    pub sha256: Option<String>,
     pub seconds: f64,
 }
 
@@ -163,6 +169,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Copies proven identical to their originals.
+    pub fn verified(&self) -> usize {
+        self.files.iter().filter(|f| f.sha256.is_some()).count()
+    }
+
     /// Machine-readable report (`--json`).
     pub fn to_json(&self, opts: &Options) -> Value {
         let files: Vec<Value> = self
@@ -177,6 +188,8 @@ impl Report {
                     "error": f.error,
                     "warning": f.warning,
                     "proxy": f.proxy.as_ref().map(|p| p.to_string_lossy()),
+                    "verified": f.sha256.is_some(),
+                    "sha256": f.sha256,
                     "seconds": (f.seconds * 1000.0).round() / 1000.0,
                 })
             })
@@ -191,6 +204,7 @@ impl Report {
                 "converted": self.done.len(),
                 "skipped": self.skipped.len(),
                 "failed": self.failed.len(),
+                "verified": self.verified(),
                 "planned": self.files.iter().filter(|f| f.outcome == Outcome::Planned).count(),
             },
             "warnings": self.warnings,
@@ -402,6 +416,7 @@ pub fn video_command(
     }
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-nostats", "-progress", "pipe:1"])
         .args(hw.input_args())
         .arg("-i")
         .arg(src);
@@ -452,7 +467,8 @@ pub fn proxy_command(master: &Path, tmp: &Path, info: &VideoInfo) -> Command {
     }
     filters.push(Frame::MaxSide(PROXY_SIDE).filter());
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-nostats", "-progress", "pipe:1", "-i"])
         .arg(master)
         .args(["-map", &format!("0:{}", info.index), "-map", "0:a:0?"])
         .args(["-vf", &filters.join(",")])
@@ -521,11 +537,40 @@ pub fn ffmpeg_image_command(src: &Path, tmp: &Path, target_ext: &str) -> Command
     cmd
 }
 
-fn run_tool(mut cmd: Command, opts: &Options) -> Result<()> {
+/// Called with how much of a file is done, from 0 to 1.
+type OnPart<'a> = &'a (dyn Fn(f32) + Sync);
+
+/// Follow an ffmpeg command started with `-progress pipe:1` whose output lasts `seconds`.
+struct Track<'a> {
+    seconds: f64,
+    on: OnPart<'a>,
+}
+
+impl<'a> Track<'a> {
+    fn new(seconds: Option<f64>, on: OnPart<'a>) -> Option<Self> {
+        seconds.map(|seconds| Self { seconds, on })
+    }
+}
+
+/// Fraction done from one line of ffmpeg's `-progress` output.
+fn parse_progress(line: &str, seconds: f64) -> Option<f32> {
+    let us: f64 = line.trim().strip_prefix("out_time_us=")?.parse().ok()?;
+    Some((us / 1e6 / seconds).clamp(0.0, 1.0) as f32)
+}
+
+fn run_tool(cmd: Command, opts: &Options) -> Result<()> {
+    run_tracked(cmd, opts, None)
+}
+
+fn run_tracked(mut cmd: Command, opts: &Options, track: Option<Track>) -> Result<()> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if track.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("{name} not found (run `frameferry doctor`)"))?;
@@ -536,12 +581,22 @@ fn run_tool(mut cmd: Command, opts: &Options) -> Result<()> {
         let _ = pipe.read_to_end(&mut buf);
         buf
     });
-    let status = if opts.cancel.is_none() {
-        child.wait()?
-    } else {
+    let status = std::thread::scope(|s| {
+        if let (Some(t), Some(out)) = (track, child.stdout.take()) {
+            s.spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    if let Some(f) = parse_progress(&line, t.seconds) {
+                        (t.on)(f);
+                    }
+                }
+            });
+        }
+        if opts.cancel.is_none() {
+            return Ok(child.wait()?);
+        }
         loop {
             if let Some(s) = child.try_wait()? {
-                break s;
+                return Ok(s);
             }
             if opts.cancelled() {
                 let _ = child.kill();
@@ -550,7 +605,7 @@ fn run_tool(mut cmd: Command, opts: &Options) -> Result<()> {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-    };
+    })?;
     let stderr = reader.join().unwrap_or_default();
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr);
@@ -567,11 +622,73 @@ fn run_tool(mut cmd: Command, opts: &Options) -> Result<()> {
 
 fn copy_times(src: &Path, dst: &Path) -> Result<()> {
     let modified = std::fs::metadata(src)?.modified()?;
-    File::options()
-        .write(true)
-        .open(dst)?
-        .set_modified(modified)?;
+    // opened for reading: a copy of a read-only original is read-only too
+    File::open(dst)?.set_modified(modified)?;
     Ok(())
+}
+
+/// Copies at least this big report progress while they run.
+const BIG_COPY: u64 = 64 << 20;
+
+/// `std::fs::copy` (instant clones where the disk supports them), reporting progress for big files.
+fn copy_file(src: &Path, dst: &Path, on: OnPart) -> Result<()> {
+    let size = std::fs::metadata(src)?.len();
+    if size < BIG_COPY {
+        std::fs::copy(src, dst)?;
+        return Ok(());
+    }
+    std::thread::scope(|s| {
+        let copy = s.spawn(|| std::fs::copy(src, dst));
+        while !copy.is_finished() {
+            std::thread::sleep(Duration::from_millis(50));
+            if let Ok(m) = std::fs::metadata(dst) {
+                on((m.len() as f64 / size as f64).min(1.0) as f32);
+            }
+        }
+        copy.join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("copying stopped unexpectedly")))
+    })?;
+    Ok(())
+}
+
+/// SHA-256 of a whole file; stops early when the run is cancelled.
+fn sha256_file(path: &Path, opts: &Options, on: OnPart) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let size = f.metadata()?.len().max(1);
+    let mut h = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let (mut read, mut told) = (0u64, 0);
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        read += n as u64;
+        let percent = read * 100 / size;
+        if percent > told {
+            told = percent;
+            on(percent.min(100) as f32 / 100.0);
+        }
+        if opts.cancelled() {
+            bail!("cancelled");
+        }
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The checksum both files share, or an error when their contents differ.
+fn verify_copy(src: &Path, copy: &Path, opts: &Options, on: OnPart) -> Result<String> {
+    let a = sha256_file(src, opts, &|f| on(f * 0.5))?;
+    let b = sha256_file(copy, opts, &|f| on(0.5 + f * 0.5))?;
+    if a != b {
+        bail!(
+            "checksums differ (original {}, copy {})",
+            &a[..12],
+            &b[..12]
+        );
+    }
+    Ok(a)
 }
 
 /// exiftool arguments that copy EXIF/GPS/XMP/QuickTime tags from `src` onto `dst`.
@@ -606,7 +723,20 @@ fn copy_metadata(src: &Path, dst: &Path, opts: &Options) -> Option<String> {
         .map(|e| format!("metadata not copied: {e:#}"))
 }
 
-fn run_job(job: &Job, opts: &Options, exiftool: bool, encoder: Encoder) -> Result<Option<String>> {
+/// What a finished file came with.
+#[derive(Default)]
+struct Made {
+    note: Option<String>,
+    sha256: Option<String>,
+}
+
+fn run_job(
+    job: &Job,
+    opts: &Options,
+    exiftool: bool,
+    encoder: Encoder,
+    on: OnPart,
+) -> Result<Made> {
     let parent = job.dst.parent().context("bad destination")?;
     std::fs::create_dir_all(parent)?;
     let stem = job.dst.file_stem().unwrap_or_default().to_string_lossy();
@@ -618,9 +748,17 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool, encoder: Encoder) -> Resul
     let tmp = parent.join(format!(".{stem}.part{ext}"));
     let result = (|| {
         let mut notes: Vec<String> = vec![];
+        let mut sha256 = None;
         match job.kind {
             Kind::Copy => {
-                std::fs::copy(&job.src, &tmp)?;
+                let share = if opts.verify { 0.5 } else { 1.0 };
+                copy_file(&job.src, &tmp, &|f| on(f * share))?;
+                if opts.verify {
+                    // written out first, so a disk that can't store the data fails here
+                    File::open(&tmp)?.sync_all()?;
+                    let sum = verify_copy(&job.src, &tmp, opts, &|f| on(0.5 + f * 0.5));
+                    sha256 = Some(sum.context("the copy could not be verified")?);
+                }
             }
             Kind::Image => {
                 let cmd = image_command(&job.src, &tmp, &ext);
@@ -639,12 +777,14 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool, encoder: Encoder) -> Resul
                 if info.dolby_vision {
                     notes.push(dolby_vision_note(&info, opts.keep_hdr));
                 }
+                let (_, stretch) = output_rate(&info, opts.slomo, opts.preset.max_fps);
+                let seconds = info.duration.map(|d| d * stretch.unwrap_or(1.0));
                 let soft = video_command(&job.src, &tmp, &info, opts, Encoder::Software);
                 if encoder == Encoder::Software || !uses_x264(opts.preset) {
-                    run_tool(soft, opts)?;
+                    run_tracked(soft, opts, Track::new(seconds, on))?;
                 } else {
                     let hard = video_command(&job.src, &tmp, &info, opts, encoder);
-                    if let Err(e) = run_tool(hard, opts) {
+                    if let Err(e) = run_tracked(hard, opts, Track::new(seconds, on)) {
                         if opts.cancelled() {
                             return Err(e);
                         }
@@ -652,7 +792,7 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool, encoder: Encoder) -> Resul
                             "{} encoding failed ({e:#}); used software",
                             encoder.name()
                         ));
-                        run_tool(soft, opts)?;
+                        run_tracked(soft, opts, Track::new(seconds, on))?;
                     }
                 }
             }
@@ -662,21 +802,25 @@ fn run_job(job: &Job, opts: &Options, exiftool: bool, encoder: Encoder) -> Resul
         }
         copy_times(&job.src, &tmp)?;
         std::fs::rename(&tmp, &job.dst)?;
-        Ok((!notes.is_empty()).then(|| notes.join("; ")))
+        Ok(Made {
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
+            sha256,
+        })
     })();
     let _ = std::fs::remove_file(&tmp);
     result
 }
 
 /// Write the edit proxy for a finished video (atomically, like every other output).
-fn make_proxy(master: &Path, proxy: &Path, opts: &Options) -> Result<()> {
+fn make_proxy(master: &Path, proxy: &Path, opts: &Options, on: OnPart) -> Result<()> {
     let dir = proxy.parent().context("bad proxy path")?;
     std::fs::create_dir_all(dir)?;
     let stem = proxy.file_stem().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{stem}.part.mp4"));
     let result = (|| {
         let info = probe(master)?;
-        run_tool(proxy_command(master, &tmp, &info), opts)?;
+        let track = Track::new(info.duration, on);
+        run_tracked(proxy_command(master, &tmp, &info), opts, track)?;
         copy_times(master, &tmp)?;
         std::fs::rename(&tmp, proxy)?;
         Ok(())
@@ -709,6 +853,12 @@ fn save_manifest(out_dir: &Path, m: &Map<String, Value>) -> Result<()> {
 /// Progress events emitted while converting.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// `src` is being worked on; `fraction` (0 to 1) stays 0 when it can't be measured.
+    Progress {
+        src: PathBuf,
+        fraction: f32,
+        total: usize,
+    },
     Done {
         src: PathBuf,
         dst: PathBuf,
@@ -727,6 +877,7 @@ pub enum Event {
 /// Print one line per file (used by the CLI when stderr is not a terminal).
 pub fn print_event(e: Event) {
     match e {
+        Event::Progress { .. } => {}
         Event::Done {
             dst,
             warning,
@@ -749,16 +900,21 @@ pub fn print_event(e: Event) {
 /// Work left for one file.
 struct Task {
     job: Job,
-    /// The full-size file is already there; only its proxy is missing.
-    proxy_only: bool,
+    /// False when the full-size file is already there.
+    convert: bool,
+    /// Check an earlier copy against its original.
+    verify: bool,
+    /// Proxy to make.
     proxy: Option<PathBuf>,
 }
 
-pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) -> Result<Report> {
-    let started = Instant::now();
-    let mut report = Report::default();
-    let manifest = load_manifest(&opts.out_dir);
-    let mut todo = vec![];
+/// Sort the planned jobs into work left to do and files that are already finished.
+fn split(
+    jobs: Vec<Job>,
+    opts: &Options,
+    manifest: &Map<String, Value>,
+) -> (Vec<Task>, Vec<FileResult>) {
+    let (mut todo, mut finished) = (vec![], vec![]);
     for mut job in jobs {
         let made = manifest
             .get(&job.key)
@@ -772,33 +928,152 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
         }
         let proxy = wanted_proxy(&job.dst, &job.src, opts);
         let proxy_missing = proxy.as_ref().is_some_and(|p| !p.exists());
-        if done && !proxy_missing {
-            report.files.push(FileResult {
-                src: job.src.clone(),
+        let verify = done && !in_place && opts.verify && !opts.dry_run && job.kind == Kind::Copy;
+        if done && !proxy_missing && !verify {
+            finished.push(FileResult {
+                src: job.src,
                 dst: job.dst,
                 kind: job.kind,
                 outcome: Outcome::Skipped,
                 error: None,
                 warning: None,
                 proxy,
+                sha256: None,
                 seconds: 0.0,
             });
-            report.skipped.push(job.src);
         } else {
             todo.push(Task {
                 job,
-                proxy_only: done,
-                proxy,
+                convert: !done,
+                verify,
+                proxy: proxy.filter(|_| !done || proxy_missing),
             });
         }
     }
+    (todo, finished)
+}
+
+/// Typical bits per pixel of a preset's video.
+fn bits_per_pixel(p: &Preset) -> f64 {
+    if uses_x264(p) {
+        0.2
+    } else {
+        3.6 // ProRes 422 HQ and DNxHR HQ: about 220 Mbit/s for 1080p30
+    }
+}
+
+/// Rough output size of one video, in bytes.
+fn estimate_video(info: &VideoInfo, opts: &Options) -> u64 {
+    let p = opts.preset;
+    let (fps, stretch) = output_rate(info, opts.slomo, p.max_fps);
+    let seconds = info.duration.unwrap_or(0.0) * stretch.unwrap_or(1.0);
+    let (w, h) = p.frame.size(info.width, info.height);
+    let audio = if uses_x264(p) { 256e3 } else { 1536e3 };
+    let bits = f64::from(w) * f64::from(h) * fps.as_f64() * bits_per_pixel(p) + audio;
+    (bits * seconds / 8.0) as u64
+}
+
+fn estimate_proxy(info: &VideoInfo) -> u64 {
+    let (w, h) = Frame::MaxSide(PROXY_SIDE).size(info.width, info.height);
+    let bits = f64::from(w) * f64::from(h) * info.fps.as_f64() * 0.12 + 128e3;
+    (bits * info.duration.unwrap_or(0.0) / 8.0) as u64
+}
+
+/// How much bigger a converted still gets: HEIC and JPEG are far smaller than PNG or TIFF.
+fn still_growth(src: &Path, target_ext: &str) -> u64 {
+    let compressed = !matches!(ext_of(src).as_str(), "png" | "tif" | "tiff");
+    match target_ext {
+        "tif" | "tiff" if compressed => 20,
+        "png" if compressed => 12,
+        "jpg" if compressed => 3,
+        "jpg" => 1,
+        _ => 3,
+    }
+}
+
+/// Space the jobs are likely to need and what the output disk has left; `None` if the disk can't
+/// be queried. The needed amount is an estimate, and an upper bound when there is plenty of room.
+pub fn check_space(jobs: &[Job], opts: &Options) -> Option<Space> {
+    let free = free_space(&opts.out_dir)?;
+    let (tasks, _) = split(jobs.to_vec(), opts, &load_manifest(&opts.out_dir));
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let mut fixed = 0u64;
+    let mut videos = vec![];
+    let mut most = 0u64;
+    for t in &tasks {
+        let src = size(&t.job.src);
+        let ext = ext_of(&t.job.dst);
+        match t.job.kind {
+            _ if !t.convert => {}
+            Kind::Copy => fixed = fixed.saturating_add(src),
+            Kind::Image => {
+                fixed = fixed.saturating_add(src.saturating_mul(still_growth(&t.job.src, &ext)));
+            }
+            Kind::Video => {}
+        }
+        if (t.convert && t.job.kind == Kind::Video) || t.proxy.is_some() {
+            videos.push(t);
+            // far more than real footage grows by
+            let times = if uses_x264(opts.preset) { 20 } else { 200 };
+            most = most.saturating_add(src.saturating_mul(times));
+        }
+    }
+    let bound = fixed.saturating_add(most);
+    if videos.is_empty() || bound <= free {
+        return Some(Space {
+            needed: bound,
+            free,
+        });
+    }
+    // it might not fit: read every video's length and size for a better estimate
+    let next = Mutex::new(videos.into_iter());
+    let total = Mutex::new(fixed);
+    std::thread::scope(|s| {
+        for _ in 0..opts.jobs.clamp(1, 8) {
+            s.spawn(|| loop {
+                let Some(t) = next.lock().unwrap().next() else {
+                    break;
+                };
+                if opts.cancelled() {
+                    break;
+                }
+                let Ok(info) = probe(&t.job.src) else {
+                    continue; // reported when it fails to convert
+                };
+                let mut bytes = 0;
+                if t.convert && t.job.kind == Kind::Video {
+                    bytes += estimate_video(&info, opts);
+                }
+                if t.proxy.is_some() {
+                    bytes += estimate_proxy(&info);
+                }
+                let mut total = total.lock().unwrap();
+                *total = total.saturating_add(bytes);
+            });
+        }
+    });
+    Some(Space {
+        needed: total.into_inner().unwrap(),
+        free,
+    })
+}
+
+/// Shared by the workers.
+struct State {
+    report: Report,
+    manifest: Map<String, Value>,
+    finished: usize,
+}
+
+pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) -> Result<Report> {
+    let started = Instant::now();
+    let mut report = Report::default();
+    let manifest = load_manifest(&opts.out_dir);
+    let (todo, finished) = split(jobs, opts, &manifest);
+    report.skipped = finished.iter().map(|f| f.src.clone()).collect();
+    report.files = finished;
     let exiftool = opts.metadata && which("exiftool");
-    if opts.metadata
-        && !exiftool
-        && todo
-            .iter()
-            .any(|t| !t.proxy_only && t.job.kind != Kind::Copy)
-    {
+    if opts.metadata && !exiftool && todo.iter().any(|t| t.convert && t.job.kind != Kind::Copy) {
         report.warnings.push(
             "exiftool not found: GPS/camera metadata may be incomplete on converted files \
              (install exiftool; see `frameferry doctor`)"
@@ -815,6 +1090,7 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                 error: None,
                 warning: None,
                 proxy: t.proxy,
+                sha256: None,
                 seconds: 0.0,
             });
         }
@@ -830,35 +1106,61 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
     report.warnings.extend(note);
     let total = todo.len();
     let queue = Mutex::new(todo.into_iter());
-    let state = Mutex::new((report, manifest));
+    let state = Mutex::new(State {
+        report,
+        manifest,
+        finished: 0,
+    });
     std::thread::scope(|s| {
         for _ in 0..opts.jobs.clamp(1, 64) {
             s.spawn(|| loop {
                 if opts.cancelled() {
                     break;
                 }
-                let Some(Task {
-                    job,
-                    proxy_only,
-                    proxy,
-                }) = queue.lock().unwrap().next()
-                else {
+                let Some(task) = queue.lock().unwrap().next() else {
                     break;
                 };
+                let Task {
+                    job,
+                    convert,
+                    verify,
+                    proxy,
+                } = task;
                 let t = Instant::now();
-                let mut res = if proxy_only {
-                    Ok(None)
+                let tell = |fraction: f32| {
+                    on_event(Event::Progress {
+                        src: job.src.clone(),
+                        fraction,
+                        total,
+                    });
+                };
+                tell(0.0);
+                // the proxy is the smaller half of the work
+                let share = match (convert || verify, proxy.is_some()) {
+                    (true, true) => 0.8,
+                    (true, false) => 1.0,
+                    _ => 0.0,
+                };
+                let main = |f: f32| tell(f * share);
+                let mut res = if convert {
+                    run_job(&job, opts, exiftool, encoder, &main)
+                } else if verify {
+                    verify_copy(&job.src, &job.dst, opts, &main)
+                        .map(|sum| Made {
+                            sha256: Some(sum),
+                            ..Default::default()
+                        })
+                        .context("the earlier copy no longer matches (--force copies it again)")
                 } else {
-                    run_job(&job, opts, exiftool, encoder)
+                    Ok(Made::default())
                 };
                 if res.is_err() && opts.cancelled() {
                     break; // not a failure: the user stopped it
                 }
                 let rel = |p: &Path| p.strip_prefix(&opts.out_dir).unwrap_or(p).to_path_buf();
-                if res.is_ok() && !proxy_only {
+                if res.is_ok() && convert {
                     // record the full-size file now: the proxy can take a while or be cancelled
-                    let mut guard = state.lock().unwrap();
-                    let manifest = &mut guard.1;
+                    let manifest = &mut state.lock().unwrap().manifest;
                     let r = rel(&job.dst);
                     manifest.insert(job.key.clone(), Value::from(r.to_string_lossy()));
                     manifest.insert(owner_key(&r), Value::from(job.key.clone()));
@@ -867,27 +1169,27 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                     }
                 }
                 let mut made_proxy = None;
-                if let (Ok(note), Some(p)) = (&mut res, &proxy) {
+                if let (Ok(made), Some(p)) = (&mut res, &proxy) {
                     let key = format!("{}:proxy", job.key);
-                    let foreign =
-                        p.exists() && !owns(&state.lock().unwrap().1, &opts.out_dir, p, &key);
+                    let foreign = p.exists()
+                        && !owns(&state.lock().unwrap().manifest, &opts.out_dir, p, &key);
                     let r = if foreign {
                         Err(anyhow::anyhow!("{} already exists", p.display()))
                     } else {
-                        make_proxy(&job.dst, p, opts)
+                        make_proxy(&job.dst, p, opts, &|f| tell(share + f * (1.0 - share)))
                     };
                     match r {
                         Ok(()) => {
-                            let mut guard = state.lock().unwrap();
-                            guard.1.insert(owner_key(&rel(p)), Value::from(key));
-                            if let Err(e) = save_manifest(&opts.out_dir, &guard.1) {
+                            let manifest = &mut state.lock().unwrap().manifest;
+                            manifest.insert(owner_key(&rel(p)), Value::from(key));
+                            if let Err(e) = save_manifest(&opts.out_dir, manifest) {
                                 eprintln!("warning: could not save manifest: {e}");
                             }
                             made_proxy = Some(p.clone());
                         }
                         Err(e) => {
                             let e = format!("proxy not written: {e:#}");
-                            *note = Some(match note.take() {
+                            made.note = Some(match made.note.take() {
                                 Some(n) => format!("{n}; {e}"),
                                 None => e,
                             });
@@ -896,7 +1198,9 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                 }
                 let seconds = t.elapsed().as_secs_f64();
                 let mut guard = state.lock().unwrap();
-                let report = &mut guard.0;
+                guard.finished += 1;
+                let finished = guard.finished;
+                let report = &mut guard.report;
                 let mut entry = FileResult {
                     src: job.src.clone(),
                     dst: job.dst.clone(),
@@ -905,17 +1209,25 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                     error: None,
                     warning: None,
                     proxy: made_proxy,
+                    sha256: None,
                     seconds,
                 };
                 let event = match res {
-                    Ok(warning) => {
-                        report.done.push(job.dst.clone());
-                        entry.warning.clone_from(&warning);
+                    Ok(made) => {
+                        if convert || proxy.is_some() {
+                            report.done.push(job.dst.clone());
+                        } else {
+                            // only checked, nothing written
+                            report.skipped.push(job.src.clone());
+                            entry.outcome = Outcome::Skipped;
+                        }
+                        entry.warning.clone_from(&made.note);
+                        entry.sha256 = made.sha256;
                         Event::Done {
                             src: job.src,
                             dst: job.dst,
-                            warning,
-                            finished: report.done.len() + report.failed.len(),
+                            warning: made.note,
+                            finished,
                             total,
                         }
                     }
@@ -927,7 +1239,7 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                         Event::Failed {
                             src: job.src,
                             error,
-                            finished: report.done.len() + report.failed.len(),
+                            finished,
                             total,
                         }
                     }
@@ -938,7 +1250,7 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
             });
         }
     });
-    let mut report = state.into_inner().unwrap().0;
+    let mut report = state.into_inner().unwrap().report;
     report.cancelled = opts.cancelled();
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -1130,6 +1442,71 @@ mod tests {
         assert_eq!(jobs[0].dst, clip);
         let r = run(jobs, &o, &|_| {}).unwrap();
         assert_eq!((r.skipped.len(), r.done.len()), (2, 0));
+    }
+
+    #[test]
+    fn progress_lines() {
+        assert_eq!(parse_progress("out_time_us=500000", 2.0), Some(0.25));
+        assert_eq!(parse_progress("out_time_us=9000000", 2.0), Some(1.0));
+        assert_eq!(parse_progress("out_time_us=N/A", 2.0), None);
+        assert_eq!(parse_progress("frame=12", 2.0), None);
+    }
+
+    #[test]
+    fn video_estimates() {
+        let info = VideoInfo {
+            width: 1920,
+            height: 1080,
+            duration: Some(60.0),
+            ..Default::default()
+        };
+        let mb = |preset| {
+            estimate_video(&info, &opts(preset, Path::new("/o"), Layout::Flat)) / 1_000_000
+        };
+        // a minute of 1080p30: ProRes HQ is about 1.65 GB
+        assert!((1500..1900).contains(&mb("prores")), "{}", mb("prores"));
+        assert!((50..200).contains(&mb("editor")), "{}", mb("editor"));
+        assert!(estimate_proxy(&info) < 50_000_000);
+        // baked-in slow motion lasts longer
+        let hi = VideoInfo {
+            fps: Rate(240, 1),
+            ..info
+        };
+        let mut o = opts("prores", Path::new("/o"), Layout::Flat);
+        let keep = estimate_video(&hi, &o);
+        o.slomo = SlowMo::Slow;
+        assert!(estimate_video(&hi, &o).abs_diff(keep) < keep / 10);
+    }
+
+    #[test]
+    fn verify_finds_a_changed_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::write(&a, vec![7; 3 << 20]).unwrap();
+        std::fs::copy(&a, &b).unwrap();
+        let o = opts("original", d.path(), Layout::Flat);
+        let seen = Mutex::new(vec![]);
+        let on = |f| seen.lock().unwrap().push(f);
+        assert_eq!(verify_copy(&a, &b, &o, &on).unwrap().len(), 64);
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.is_sorted() && seen.last() == Some(&1.0), "{seen:?}");
+        let mut data = std::fs::read(&b).unwrap();
+        data[1 << 20] ^= 1; // same size, one bit
+        std::fs::write(&b, data).unwrap();
+        assert!(verify_copy(&a, &b, &o, &|_| {}).is_err());
+    }
+
+    #[test]
+    fn read_only_originals_copy_with_their_dates() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("a.jpg");
+        std::fs::write(&src, b"\xff\xd8\xff\xe0 jpeg").unwrap();
+        let mut perm = std::fs::metadata(&src).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&src, perm).unwrap();
+        let o = opts("editor", &d.path().join("out"), Layout::Flat);
+        let r = run(plan(&[src], d.path(), &o).unwrap(), &o, &|_| {}).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
     }
 
     #[test]

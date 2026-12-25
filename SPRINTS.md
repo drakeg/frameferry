@@ -121,14 +121,23 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 
 **Acceptance:** originals byte-identical after converting into their own folder; proxy frame count equals the full-size file; every `--encoder` value gives a valid file on a machine without that hardware.
 
-## Sprint 5 — First public release (next)
+## Sprint 5 — First public release (2026-12-25)
 
 **Goal:** Someone else can install FrameFerry and import from their phone.
 
-- [ ] Thumbnails and per-file progress in the app (E4.3)
-- [ ] Free disk space check (E3.3) and `--verify` (E3.4)
-- [ ] Flatpak build verified in CI or on a Linux box (E5.4)
+- [x] App: preview on every row (HEIC, RAW, HDR video), loaded in the background for rows on screen; percentage per file, also for proxies, large copies and verification
+- [x] CLI: the progress bar counts how far the running files are
+- [x] Free disk space check: estimates from clip length, size, preset and proxies; the CLI warns (also in the JSON report), the app asks first; `device` imports over ifuse check too
+- [x] `--verify` / **Verify copies**: SHA-256 of original and copy, for new and earlier copies; checksums in the JSON report
+- [x] Flatpak: moved to the 25.08 runtime (its ffmpeg covers every preset), added the missing Perl and popt, pinned the generator; CI builds it, converts H.264, HDR and HEIC files inside the sandbox, opens the app and keeps the bundle as an artifact
+- [x] Fixed: read-only originals failed to copy ("Permission denied" when setting the date); status pills no longer stretch with the row
 - [ ] Device smoke runs recorded (owner)
 - [ ] Homebrew tap, secrets and first tag (owner)
 
 **Acceptance:** clean-machine install on both OSes; at least one recorded iPhone run per OS.
+
+**Not tested:** the Flatpak with a real iPhone (USB) or on a desktop session; the disk space check does not cover the import step of gphoto2 (only ifuse).
+
+## Sprint 6 — Pick, trim and name (next)
+
+**Goal:** Import chosen clips from a phone without the terminal. Stories E1.3, E2.7, E6.1 and E6.2 in [PLAN.md](PLAN.md), plus the Flathub submission.

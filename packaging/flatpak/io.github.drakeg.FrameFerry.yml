@@ -1,38 +1,34 @@
 # Build: packaging/flatpak/build.sh  (generates cargo-sources.json, then runs flatpak-builder)
 app-id: io.github.drakeg.FrameFerry
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+# ffmpeg comes with the runtime; its codecs-extra extension (installed automatically) adds x264.
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-add-extensions:
-  # Full ffmpeg (HEVC, ProRes, zscale) without bundling codecs ourselves.
-  org.freedesktop.Platform.ffmpeg-full:
-    directory: lib/ffmpeg
-    version: '24.08'
-    add-ld-path: .
 command: frameferry-gui
 finish-args:
   - --share=ipc
   - --socket=wayland
   - --socket=fallback-x11
-  - --device=dri
-  - --device=all          # USB access for iPhone/iPad via gphoto2
+  - --device=all          # GPU, and USB access for iPhone/iPad via gphoto2
   - --filesystem=home
   - --filesystem=/media
   - --filesystem=/run/media
-  - --env=PATH=/app/bin:/app/lib/ffmpeg/bin:/usr/bin
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 cleanup:
   - /include
   - /lib/pkgconfig
+  - /lib/cmake
   - /share/man
+  - /share/doc
   - '*.a'
+  - '*.la'
 modules:
   - name: libde265
     buildsystem: cmake-ninja
-    config-opts: [-DENABLE_SDL=OFF, -DENABLE_DECODER=OFF]
+    config-opts: [-DCMAKE_BUILD_TYPE=Release, -DENABLE_SDL=OFF, -DENABLE_DECODER=OFF]
     sources:
       - type: archive
         url: https://github.com/strukturag/libde265/releases/download/v1.0.15/libde265-1.0.15.tar.gz
@@ -40,23 +36,42 @@ modules:
 
   - name: libheif
     buildsystem: cmake-ninja
-    config-opts: [-DWITH_EXAMPLES=ON, -DWITH_GDK_PIXBUF=OFF, -DBUILD_TESTING=OFF, -DWITH_X265=OFF]
+    config-opts: [-DCMAKE_BUILD_TYPE=Release, -DWITH_EXAMPLES=ON, -DWITH_GDK_PIXBUF=OFF, -DBUILD_TESTING=OFF, -DWITH_X265=OFF]
     sources:
       - type: archive
         url: https://github.com/strukturag/libheif/releases/download/v1.19.5/libheif-1.19.5.tar.gz
         sha256: d3cf0a76076115a070f9bc87cf5259b333a1f05806500045338798486d0afbaf
 
+  # exiftool is a Perl script and the runtime has no Perl
+  - name: perl
+    no-autogen: true
+    config-opts: [-des, -Dman1dir=none, -Dman3dir=none]
+    cleanup: [/bin/corelist, /bin/cpan, /bin/perldoc, '*.pod']
+    sources:
+      - type: archive
+        url: https://www.cpan.org/src/5.0/perl-5.42.0.tar.xz
+        sha256: 73cf6cc1ea2b2b1c110a18c14bbbc73a362073003893ffcedc26d22ebdbdd0c3
+      - type: script
+        dest-filename: configure
+        commands:
+          - exec ./Configure -Dprefix=/app -Dvendorprefix=/app "$@"
+
   - name: exiftool
     buildsystem: simple
     build-commands:
-      - perl Makefile.PL
-      - make install PREFIX=/app INSTALLSITELIB=/app/lib/perl5 INSTALLSITEBIN=/app/bin INSTALLSITESCRIPT=/app/bin
-    post-install:
-      - sed -i '1a use lib "/app/lib/perl5";' /app/bin/exiftool
+      - /app/bin/perl Makefile.PL
+      - make install
     sources:
       - type: archive
         url: https://github.com/exiftool/exiftool/archive/refs/tags/13.10.tar.gz
         sha256: a2e2739435c3b5106d411a538cecb2e138a1bf1b82fd5ad5059a678b4ed2b7da
+
+  - name: popt
+    config-opts: [--disable-static, --disable-nls]
+    sources:
+      - type: archive
+        url: http://ftp.rpm.org/popt/releases/popt-1.x/popt-1.19.tar.gz
+        sha256: c25a4838fc8e4c1c8aacb8bd620edb3084a3d63bf8987fdad3ca2758c63240f9
 
   - name: libgphoto2
     config-opts: [--disable-static, --without-libxml-2.0]
@@ -78,7 +93,7 @@ modules:
       env:
         CARGO_HOME: /run/build/frameferry/cargo
     build-commands:
-      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline fetch --locked --manifest-path Cargo.toml
       - cargo --offline build --release --locked
       - install -Dm755 target/release/frameferry -t /app/bin
       - install -Dm755 target/release/frameferry-gui -t /app/bin
@@ -87,6 +102,21 @@ modules:
       - install -Dm644 packaging/flatpak/io.github.drakeg.FrameFerry.metainfo.xml -t /app/share/metainfo
       - install -Dm644 assets/icon-256.png /app/share/icons/hicolor/256x256/apps/io.github.drakeg.FrameFerry.png
     sources:
+      # only what the build needs, so local build output isn't copied in
+      - type: file
+        path: ../../Cargo.toml
+      - type: file
+        path: ../../Cargo.lock
       - type: dir
-        path: ../..
+        path: ../../src
+        dest: src
+      - type: dir
+        path: ../../assets
+        dest: assets
+      - type: dir
+        path: ../../packaging/linux
+        dest: packaging/linux
+      - type: file
+        path: io.github.drakeg.FrameFerry.metainfo.xml
+        dest: packaging/flatpak
       - cargo-sources.json

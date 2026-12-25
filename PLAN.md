@@ -44,18 +44,18 @@ The product plan: goals, epics, stories and the sprint roadmap. [SPRINTS.md](SPR
 | **E3** | **Safety** | | | | |
 | E3.1 | Never overwrite an original or an unrelated file | Converting into the source folder leaves every original identical | M | 4 | Done |
 | E3.2 | Stop a run cleanly | Stop ends within a second and leaves no partial files | S | 4 | Done |
-| E3.3 | Check free disk space first | A run that can't fit warns before it starts | S | 5 | Ready |
-| E3.4 | Verify copies | `--verify` compares checksums for `original` copies | S | 5 | Ready |
+| E3.3 | Check free disk space first | A run that can't fit warns before it starts | S | 5 | Done |
+| E3.4 | Verify copies | `--verify` compares checksums for `original` copies | S | 5 | Done |
 | **E4** | **Desktop app** | | | | |
 | E4.1 | Drag, pick, convert | Mixed selection gives JPEGs and MP4s | L | 1b–3 | Done |
 | E4.2 | Settings are remembered | Options survive a restart | S | 4 | Done |
-| E4.3 | Thumbnails and per-file progress | Rows show a preview and a percentage | M | 5 | Ready |
+| E4.3 | Thumbnails and per-file progress | Rows show a preview and a percentage | M | 5 | Done |
 | E4.4 | Keyboard and screen-reader access | Every action reachable without a mouse | M | 7 | Backlog |
 | **E5** | **Distribution** | | | | |
 | E5.1 | Release pipeline | A tag builds all packages with checksums | L | 3 | Built; never run |
 | E5.2 | One-command install | `brew install` works on a clean machine | M | 5 | Blocked: tap repo and token |
 | E5.3 | Notarized Mac app | Opens without a Gatekeeper warning | M | 5 | Blocked: Apple Developer ID |
-| E5.4 | Flatpak on Flathub | Builds on Linux, then submitted | M | 5 | Manifest written; build not verified |
+| E5.4 | Flatpak on Flathub | Builds on Linux, then submitted | M | 5 | Built and smoke-tested in CI; Flathub submission pending |
 | **E6** | **Audience** (runs alongside, never blocks) | | | | |
 | E6.1 | Landing page and demo video | Install steps and a before/after clip | M | 6 | Backlog |
 | E6.2 | Editor guides | One page per editor: preset and import steps | S | 6 | Backlog |

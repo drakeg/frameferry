@@ -4,9 +4,11 @@
 #[cfg(target_os = "macos")]
 mod macos;
 mod theme;
+mod thumbs;
 
 use eframe::egui;
 use frameferry::convert::{self, Event, Kind, Layout, Options, SlowMo};
+use frameferry::disk::Space;
 use frameferry::encoder::Encoder;
 use frameferry::presets::PRESETS;
 use frameferry::settings::{self, Settings};
@@ -30,13 +32,19 @@ struct Item {
 #[derive(Clone, PartialEq)]
 enum Status {
     Queued,
+    /// Being converted; 0 when the progress can't be measured.
+    Working(f32),
     Done(PathBuf),
     Failed(String),
 }
 
 enum Msg {
     Progress(Event),
-    Finished { cancelled: bool },
+    Finished {
+        cancelled: bool,
+    },
+    /// Nothing was started: the result may not fit.
+    LowSpace(Space),
     Error(String),
 }
 
@@ -53,8 +61,11 @@ struct App {
     show_about: bool,
     proxies: bool,
     hardware: bool,
+    verify: bool,
     cancel: Arc<AtomicBool>,
     saved: Settings,
+    thumbs: thumbs::Thumbs,
+    low_space: Option<Space>,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -74,7 +85,6 @@ impl App {
         #[cfg(target_os = "macos")]
         macos::install(cc);
         theme::apply(&cc.egui_ctx);
-        let _ = cc;
         // originals exported from Photos in earlier sessions
         std::thread::spawn(frameferry::photos::remove_stale_exports);
         let s = settings::default_path()
@@ -93,8 +103,11 @@ impl App {
             show_about: false,
             proxies: s.proxies,
             hardware: s.hardware,
+            verify: s.verify,
             cancel: Arc::default(),
             saved: s,
+            thumbs: thumbs::Thumbs::new(&cc.egui_ctx),
+            low_space: None,
         }
     }
 
@@ -108,6 +121,7 @@ impl App {
             slomo: self.slomo,
             proxies: self.proxies,
             hardware: self.hardware,
+            verify: self.verify,
         };
         if now != self.saved {
             if let Some(p) = settings::default_path() {
@@ -219,7 +233,8 @@ impl App {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    /// `anyway` skips the free-space check.
+    fn start(&mut self, ctx: &egui::Context, anyway: bool) {
         let files: Vec<PathBuf> = self
             .items
             .iter()
@@ -247,6 +262,7 @@ impl App {
             } else {
                 Encoder::Software
             },
+            verify: self.verify,
             cancel: Some(self.cancel.clone()),
             ..Options::new(&PRESETS[self.preset], self.out_dir.clone())
         };
@@ -260,9 +276,16 @@ impl App {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            match convert::plan(&files, root, &opts)
-                .and_then(|jobs| convert::run(jobs, &opts, &|e| send(Msg::Progress(e))))
-            {
+            let jobs = match convert::plan(&files, root, &opts) {
+                Ok(j) => j,
+                Err(e) => return send(Msg::Error(format!("{e:#}"))),
+            };
+            if !anyway {
+                if let Some(s) = convert::check_space(&jobs, &opts).filter(|s| s.is_short()) {
+                    return send(Msg::LowSpace(s));
+                }
+            }
+            match convert::run(jobs, &opts, &|e| send(Msg::Progress(e))) {
                 Ok(r) => send(Msg::Finished {
                     cancelled: r.cancelled,
                 }),
@@ -285,6 +308,16 @@ impl App {
         let mut done_running = false;
         while let Ok(msg) = rx.try_recv() {
             match msg {
+                Msg::Progress(Event::Progress { src, fraction, .. }) => {
+                    if let Some(i) = self.items.iter_mut().find(|i| i.path == src) {
+                        i.status = Status::Working(fraction);
+                    }
+                }
+                Msg::LowSpace(space) => {
+                    self.message = format!("Not started: {space}.");
+                    self.low_space = Some(space);
+                    done_running = true;
+                }
                 Msg::Progress(Event::Done {
                     src,
                     dst,
@@ -330,6 +363,11 @@ impl App {
         }
         if done_running {
             self.running = None;
+            for i in &mut self.items {
+                if matches!(i.status, Status::Working(_)) {
+                    i.status = Status::Queued; // stopped halfway
+                }
+            }
         }
     }
 
@@ -356,6 +394,7 @@ impl eframe::App for App {
         let ctx = &root.ctx().clone();
         self.poll();
         self.poll_photos();
+        self.thumbs.poll(ctx);
         if !self.photos_jobs.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -500,8 +539,16 @@ impl eframe::App for App {
             .show(root, |ui| {
                 ui.horizontal(|ui| {
                     if let Some((_, n, total)) = &self.running {
+                        let working: f32 = self
+                            .items
+                            .iter()
+                            .map(|i| match i.status {
+                                Status::Working(f) => f,
+                                _ => 0.0,
+                            })
+                            .sum();
                         ui.add(
-                            egui::ProgressBar::new(*n as f32 / (*total).max(1) as f32)
+                            egui::ProgressBar::new((*n as f32 + working) / (*total).max(1) as f32)
                                 .desired_width(200.0)
                                 .fill(theme::ACCENT)
                                 .text(format!("{n} of {total}")),
@@ -615,6 +662,8 @@ impl eframe::App for App {
                                 .on_hover_text("Also writes a small copy of every video into a Proxy folder, for smooth editing on slower computers");
                             ui.checkbox(&mut self.hardware, "Hardware encoding")
                                 .on_hover_text("Faster H.264 when this computer supports it; files can be a little larger");
+                            ui.checkbox(&mut self.verify, "Verify copies")
+                                .on_hover_text("Compares files that are copied unchanged with their originals, byte for byte (SHA-256). Takes a little longer");
                             ui.label(egui::RichText::new("Slo-mo clips").small().weak());
                             egui::ComboBox::from_id_salt("slomo")
                                 .width(ui.available_width())
@@ -735,6 +784,7 @@ impl eframe::App for App {
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
+                                            self.preview(ui, item);
                                             match item.kind {
                                                 Some(MediaKind::Photo) => {
                                                     theme::pill(ui, "PHOTO", theme::GREEN)
@@ -746,6 +796,7 @@ impl eframe::App for App {
                                             };
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add_space(5.0);
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(
@@ -783,6 +834,24 @@ impl eframe::App for App {
                                                     }
                                                     match &item.status {
                                                         Status::Queued if busy => {
+                                                            theme::pill(
+                                                                ui,
+                                                                "Waiting",
+                                                                ui.visuals().weak_text_color(),
+                                                            );
+                                                        }
+                                                        Status::Working(f) if *f > 0.0 => {
+                                                            ui.add(
+                                                                egui::ProgressBar::new(*f)
+                                                                    .desired_width(110.0)
+                                                                    .fill(theme::ACCENT)
+                                                                    .text(format!(
+                                                                        "{:.0}%",
+                                                                        f * 100.0
+                                                                    )),
+                                                            );
+                                                        }
+                                                        Status::Working(_) => {
                                                             ui.spinner();
                                                         }
                                                         Status::Queued => {
@@ -825,6 +894,7 @@ impl eframe::App for App {
                             }
                         });
                     if let Some(i) = remove {
+                        self.thumbs.forget(&self.items[i].path);
                         self.items.remove(i);
                     }
                 });
@@ -834,6 +904,7 @@ impl eframe::App for App {
             self.do_action(a, ctx);
         }
         self.about_window(ctx);
+        self.low_space_window(ctx);
         self.save_settings();
     }
 }
@@ -920,10 +991,11 @@ impl App {
                 open_in_file_manager(&self.out_dir);
             }
             Action::Convert if !busy && self.items.iter().any(|i| i.kind.is_some()) => {
-                self.start(ctx)
+                self.start(ctx, false)
             }
             Action::Clear if !busy => {
                 self.items.clear();
+                self.thumbs.clear();
                 self.message = "Ready.".into();
             }
             Action::Help => open_url("https://github.com/drakeg/frameferry#readme"),
@@ -931,6 +1003,63 @@ impl App {
             Action::About => self.show_about = true,
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {}
+        }
+    }
+
+    /// Square preview at the start of a row; only rows on screen load one.
+    fn preview(&self, ui: &mut egui::Ui, item: &Item) {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let round = egui::CornerRadius::same(6);
+        let texture = item.kind.and_then(|k| self.thumbs.get(&item.path, k));
+        match texture {
+            Some(t) => egui::Image::new(&t).corner_radius(round).paint_at(ui, rect),
+            None => {
+                let fill = ui.visuals().widgets.inactive.weak_bg_fill;
+                ui.painter().rect_filled(rect, round, fill);
+            }
+        }
+    }
+
+    /// Asks before a run that may fill the disk.
+    fn low_space_window(&mut self, ctx: &egui::Context) {
+        let Some(space) = self.low_space else {
+            return;
+        };
+        let mut choice = None;
+        let r = egui::Modal::new(egui::Id::unique("low_space")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label(
+                egui::RichText::new("There may not be enough disk space")
+                    .size(16.0)
+                    .strong(),
+            );
+            ui.label(format!(
+                "Converting these items needs about {}, and {} is free where they will be saved. \
+                 The size is an estimate.",
+                frameferry::disk::human(space.needed),
+                frameferry::disk::human(space.free),
+            ));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(theme::primary("Cancel")).clicked() {
+                    choice = Some(false);
+                }
+                if ui.button("Convert anyway").clicked() {
+                    choice = Some(true);
+                }
+            });
+        });
+        if choice.is_none() && r.should_close() {
+            choice = Some(false);
+        }
+        if let Some(go) = choice {
+            self.low_space = None;
+            if go {
+                self.start(ctx, true);
+            }
         }
     }
 
