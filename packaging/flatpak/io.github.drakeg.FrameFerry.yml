@@ -83,6 +83,8 @@ modules:
       - ./Configure -des -Dprefix=/app -Dman1dir=none -Dman3dir=none
       - make -j$FLATPAK_BUILDER_N_JOBS
       - make install
+      # installed read-only, which stops flatpak-builder from stripping them
+      - chmod -R u+w /app/bin /app/lib/perl5
     cleanup: [/bin/corelist, /bin/cpan, /bin/perldoc, '*.pod']
     sources:
       - type: archive
