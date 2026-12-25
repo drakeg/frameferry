@@ -129,7 +129,7 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 - [x] CLI: the progress bar counts how far the running files are
 - [x] Free disk space check: estimates from clip length, size, preset and proxies; the CLI warns (also in the JSON report), the app asks first; `device` imports over ifuse check too
 - [x] `--verify` / **Verify copies**: SHA-256 of original and copy, for new and earlier copies; checksums in the JSON report
-- [x] Flatpak: moved to the 25.08 runtime (its ffmpeg covers every preset), added the missing Perl and popt, pinned the generator; CI builds it, converts H.264, HDR and HEIC files inside the sandbox, opens the app and keeps the bundle as an artifact
+- [x] Flatpak: moved to the 25.08 runtime, added the missing Perl and popt and an ffmpeg that can tone-map HDR (the runtime's can't), pinned the generator; CI builds it, converts H.264, HDR and HEIC files inside the sandbox, opens the app and keeps the bundle as an artifact
 - [x] Fixed: read-only originals failed to copy ("Permission denied" when setting the date); status pills no longer stretch with the row
 - [ ] Device smoke runs recorded (owner)
 - [ ] Homebrew tap, secrets and first tag (owner)

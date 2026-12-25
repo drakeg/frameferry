@@ -12,7 +12,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "== doctor"
 in_app frameferry doctor | tee "$work/doctor.txt"
-for tool in ffmpeg ffprobe heif-convert exiftool gphoto2; do
+for tool in ffmpeg ffprobe 'ffmpeg zscale' heif-convert exiftool gphoto2; do
   grep -q "\[ok\] $tool" "$work/doctor.txt" || fail "$tool is missing from the sandbox"
 done
 

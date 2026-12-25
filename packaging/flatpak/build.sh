@@ -16,7 +16,8 @@ fi
 .venv/bin/pip install --quiet aiohttp tomlkit PyYAML
 .venv/bin/python "$gen" ../../Cargo.lock -o cargo-sources.json
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak-builder --user --install-deps-from=flathub --force-clean --install --repo=repo ${FLATPAK_BUILDER_ARGS:-} build-dir "$app.yml"
+read -ra extra <<<"${FLATPAK_BUILDER_ARGS:-}"
+flatpak-builder --user --install-deps-from=flathub --force-clean --install --repo=repo "${extra[@]}" build-dir "$app.yml"
 if [[ -n ${BUNDLE:-} ]]; then
   flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo repo "$BUNDLE" "$app"
 fi
