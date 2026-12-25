@@ -25,6 +25,32 @@ cleanup:
   - '*.a'
   - '*.la'
 modules:
+  # exiftool is a Perl script and the runtime has no Perl
+  - name: perl
+    buildsystem: simple
+    build-commands:
+      - ./Configure -des -Dprefix=/app -Dman1dir=none -Dman3dir=none
+      - make -j$FLATPAK_BUILDER_N_JOBS
+      - make install
+      # flatpak-builder can't strip read-only files, or change ones with a second (hard-linked) name
+      - rm -f /app/bin/perl5.* /app/bin/perlthanks
+      - chmod -R u+w /app/bin /app/lib/perl5
+    cleanup: [/bin/corelist, /bin/cpan, /bin/perldoc, '*.pod']
+    sources:
+      - type: archive
+        url: https://www.cpan.org/src/5.0/perl-5.42.0.tar.xz
+        sha256: 73cf6cc1ea2b2b1c110a18c14bbbc73a362073003893ffcedc26d22ebdbdd0c3
+
+  - name: exiftool
+    buildsystem: simple
+    build-commands:
+      - /app/bin/perl Makefile.PL
+      - make install
+    sources:
+      - type: archive
+        url: https://github.com/exiftool/exiftool/archive/refs/tags/13.10.tar.gz
+        sha256: a2e2739435c3b5106d411a538cecb2e138a1bf1b82fd5ad5059a678b4ed2b7da
+
   # The runtime's ffmpeg can't tone-map HDR (no zscale, and its swscale is too old), so bring our own.
   - name: x264
     config-opts: [--enable-shared, --enable-pic, --disable-cli]
@@ -75,31 +101,6 @@ modules:
       - type: archive
         url: https://github.com/strukturag/libheif/releases/download/v1.23.7/libheif-1.23.7.tar.gz
         sha256: f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475
-
-  # exiftool is a Perl script and the runtime has no Perl
-  - name: perl
-    buildsystem: simple
-    build-commands:
-      - ./Configure -des -Dprefix=/app -Dman1dir=none -Dman3dir=none
-      - make -j$FLATPAK_BUILDER_N_JOBS
-      - make install
-      # installed read-only, which stops flatpak-builder from stripping them
-      - chmod -R u+w /app/bin /app/lib/perl5
-    cleanup: [/bin/corelist, /bin/cpan, /bin/perldoc, '*.pod']
-    sources:
-      - type: archive
-        url: https://www.cpan.org/src/5.0/perl-5.42.0.tar.xz
-        sha256: 73cf6cc1ea2b2b1c110a18c14bbbc73a362073003893ffcedc26d22ebdbdd0c3
-
-  - name: exiftool
-    buildsystem: simple
-    build-commands:
-      - /app/bin/perl Makefile.PL
-      - make install
-    sources:
-      - type: archive
-        url: https://github.com/exiftool/exiftool/archive/refs/tags/13.10.tar.gz
-        sha256: a2e2739435c3b5106d411a538cecb2e138a1bf1b82fd5ad5059a678b4ed2b7da
 
   - name: popt
     config-opts: [--disable-static, --disable-nls]

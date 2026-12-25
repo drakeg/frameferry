@@ -58,7 +58,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y flatpak flatpak-builder xvfb desktop-file-utils appstream
           # the build sandbox needs user namespaces, which Ubuntu 24.04+ restricts
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: packaging/flatpak/.flatpak-builder
           key: flatpak-${{ runner.arch }}-${{ hashFiles('packaging/flatpak/*.yml') }}-${{ github.sha }}
@@ -69,6 +69,11 @@ jobs:
         run: appstreamcli validate --no-net packaging/flatpak/io.github.drakeg.FrameFerry.metainfo.xml
       - name: Build and install
         run: BUNDLE=FrameFerry.flatpak FLATPAK_BUILDER_ARGS=--ccache packaging/flatpak/build.sh
+      - uses: actions/cache/save@v6
+        if: always() # finished modules are worth keeping when a later one fails
+        with:
+          path: packaging/flatpak/.flatpak-builder
+          key: flatpak-${{ runner.arch }}-${{ hashFiles('packaging/flatpak/*.yml') }}-${{ github.sha }}
       - name: Convert files and open the app inside the sandbox
         run: dbus-run-session -- packaging/flatpak/smoke.sh
       - uses: actions/upload-artifact@v7
