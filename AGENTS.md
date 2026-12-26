@@ -8,7 +8,7 @@
 - **Code:** `src/` — `sources.rs` (inputs), `probe.rs` (ffprobe), `presets.rs` (codecs, framing), `encoder.rs` (hardware H.264), `photos.rs` (Photos export), `settings.rs` (app settings), `disk.rs` (free space), `thumbs.rs` (previews), `convert.rs` (planning, manifest, workers), `main.rs` (clap CLI), `lib.rs`; desktop app in `src/bin/gui/` (egui; `macos.rs` adds native drag-and-drop for Photos file promises) behind the default `gui` feature; end-to-end tests in `tests/cli.rs`. Docker builds use `--no-default-features` (CLI only). The Flatpak is built and smoke-tested in CI (`packaging/flatpak/`).
 - **Never modify or delete originals.** Sources are read-only; outputs are written to a `.part` temp file and atomically renamed. The manifest (`OUT/.frameferry/manifest.json`) makes repeat runs incremental.
 - **Video rules:** always constant frame rate, even dimensions, `-map_metadata 0`; tone-map HDR to SDR unless `--keep-hdr`. Any new preset needs an integration test that checks codec + audio with ffprobe.
-- **Platforms:** CI must stay green on `ubuntu-latest` and `macos-latest`. No Windows-only or GPU-only code paths without a fallback.
+- **Platforms:** CI must stay green on Ubuntu and macOS (an Intel runner; run the tests on an Apple Silicon Mac too when one is at hand). No Windows-only or GPU-only code paths without a fallback.
 - **Test environment:** `docker compose run --rm test` (Linux) and `docker compose run --rm frameferry` against `./media/in`. No server, accounts or first-run admin setup apply — it is a local CLI.
 - Sprints are large batches: develop a lot, test, fix, then the next batch.
 

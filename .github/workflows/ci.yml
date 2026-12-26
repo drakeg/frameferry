@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Intel Mac: jobs for GitHub's arm64 macOS runners kept being cancelled for lack of capacity
+        os: [ubuntu-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
