@@ -1,5 +1,6 @@
 //! Media sources: a folder, an iPhone/iPad over USB (gphoto2), or the macOS Photos library (osxphotos).
 
+use crate::disk::{free_space, Space};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -254,6 +255,8 @@ pub fn copy_dcim(mount: &Path, staging: &Path) -> Result<(usize, usize)> {
         mount.to_path_buf()
     };
     let (mut copied, mut skipped) = (0, 0);
+    let mut todo = vec![];
+    let mut needed = 0;
     for src in scan_folder(&root) {
         let dst = staging.join(src.strip_prefix(&root)?);
         let meta = std::fs::metadata(&src)?;
@@ -261,15 +264,21 @@ pub fn copy_dcim(mount: &Path, staging: &Path) -> Result<(usize, usize)> {
             skipped += 1;
             continue;
         }
+        needed += meta.len();
+        todo.push((src, dst, meta));
+    }
+    let space = free_space(staging).map(|free| Space { needed, free });
+    if let Some(s) = space.filter(|s| s.is_short()) {
+        eprintln!("warning: the import may not fit on this disk: {s}");
+    }
+    for (src, dst, meta) in todo {
         std::fs::create_dir_all(dst.parent().context("bad staging path")?)?;
         let name = dst.file_name().unwrap_or_default().to_string_lossy();
         let tmp = dst.with_file_name(format!(".{name}.part"));
         std::fs::copy(&src, &tmp).with_context(|| format!("copying {}", src.display()))?;
         if let Ok(m) = meta.modified() {
-            let _ = std::fs::File::options()
-                .write(true)
-                .open(&tmp)
-                .and_then(|f| f.set_modified(m));
+            // opened for reading: a copy of a read-only file is read-only too
+            let _ = std::fs::File::open(&tmp).and_then(|f| f.set_modified(m));
         }
         std::fs::rename(&tmp, &dst)?;
         copied += 1;

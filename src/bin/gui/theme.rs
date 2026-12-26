@@ -105,14 +105,20 @@ pub fn primary(text: &str) -> egui::Button<'static> {
 
 /// Coloured status/kind badge.
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.16))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).small().strong().color(color))
-        })
-        .response
+    // sized to its text, not to the row it sits in
+    let text = RichText::new(text).small().strong().color(color);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    let pad = Vec2::new(8.0, 3.0);
+    let (rect, response) = ui.allocate_exact_size(galley.size() + 2.0 * pad, egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), color.gamma_multiply(0.16));
+    p.galley(rect.min + pad, galley, color);
+    response
 }
 
 /// The little app mark drawn in the header.

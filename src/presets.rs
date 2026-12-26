@@ -33,6 +33,18 @@ pub enum Frame {
 }
 
 impl Frame {
+    /// Output size for a `w` x `h` source.
+    pub fn size(self, w: u32, h: u32) -> (u32, u32) {
+        match self {
+            Frame::Source => (w, h),
+            Frame::MaxSide(m) => {
+                let k = (f64::from(m) / f64::from(w.max(h).max(1))).min(1.0);
+                ((f64::from(w) * k) as u32, (f64::from(h) * k) as u32)
+            }
+            Frame::Fill(w, h) => (w, h),
+        }
+    }
+
     /// ffmpeg filter chain; always ends in even dimensions.
     pub fn filter(self) -> String {
         match self {
@@ -146,6 +158,15 @@ pub fn get(name: &str) -> anyhow::Result<&'static Preset> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_sizes() {
+        use super::Frame::*;
+        assert_eq!(Source.size(322, 240), (322, 240));
+        assert_eq!(MaxSide(960).size(3840, 2160), (960, 540));
+        assert_eq!(MaxSide(960).size(640, 480), (640, 480));
+        assert_eq!(Fill(1080, 1920).size(3840, 2160), (1080, 1920));
+    }
+
     #[test]
     fn lookup() {
         assert_eq!(super::get("dnxhr").unwrap().video_ext, ".mov");

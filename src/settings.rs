@@ -13,6 +13,7 @@ pub struct Settings {
     pub slomo: SlowMo,
     pub proxies: bool,
     pub hardware: bool,
+    pub verify: bool,
 }
 
 impl Default for Settings {
@@ -25,6 +26,7 @@ impl Default for Settings {
             slomo: SlowMo::Keep,
             proxies: false,
             hardware: false,
+            verify: false,
         }
     }
 }
@@ -68,6 +70,7 @@ impl Settings {
             },
             proxies: flag("proxies"),
             hardware: flag("hardware"),
+            verify: flag("verify"),
         }
     }
 
@@ -84,6 +87,7 @@ impl Settings {
             },
             "proxies": self.proxies,
             "hardware": self.hardware,
+            "verify": self.verify,
         });
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
@@ -108,6 +112,7 @@ mod tests {
             out_dir: Some("/tmp/x".into()),
             slomo: SlowMo::Slow,
             proxies: true,
+            verify: true,
             ..Default::default()
         };
         s.save(&p).unwrap();

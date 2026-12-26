@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use frameferry::convert::{self, Event, Layout, Options, SlowMo};
 use frameferry::encoder::{self, Encoder};
 use frameferry::{presets, sources};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -98,6 +99,9 @@ struct Common {
     /// H.264 encoder for the editor, compat and shorts presets
     #[arg(long, value_enum, default_value = "software")]
     encoder: Encoder,
+    /// Check every plain copy against its original with SHA-256, including copies from earlier runs
+    #[arg(long)]
+    verify: bool,
     /// Write a JSON report of every file to PATH (`-` for stdout)
     #[arg(long, value_name = "PATH")]
     json: Option<PathBuf>,
@@ -117,34 +121,48 @@ impl Common {
 /// Terminal progress bar on stderr; falls back to one line per file.
 struct Progress {
     bar: bool,
-    last: Mutex<usize>,
+    state: Mutex<BarState>,
 }
 
-impl Progress {
-    fn new(c: &Common) -> Self {
-        Self {
-            bar: !c.no_progress && std::io::stderr().is_terminal(),
-            last: Mutex::new(0),
-        }
-    }
+#[derive(Default)]
+struct BarState {
+    finished: usize,
+    total: usize,
+    name: String,
+    /// How far along each running file is.
+    active: HashMap<PathBuf, f32>,
+}
 
-    fn event(&self, e: Event) {
-        if !self.bar {
-            return convert::print_event(e);
-        }
-        let mut err = std::io::stderr().lock();
-        let (finished, total, name) = match &e {
+impl BarState {
+    /// Update from an event; returns a line to print above the bar.
+    fn apply(&mut self, e: Event) -> Option<String> {
+        let name = |p: &Path| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        match e {
+            Event::Progress {
+                src,
+                fraction,
+                total,
+            } => {
+                self.total = total;
+                self.name = name(&src);
+                self.active.insert(src, fraction);
+                None
+            }
             Event::Done {
+                src,
                 dst,
                 warning,
                 finished,
                 total,
-                ..
             } => {
-                if let Some(w) = warning {
-                    let _ = writeln!(err, "\r\x1b[2K  warning: {}: {w}", dst.display());
-                }
-                (*finished, *total, dst.file_name().unwrap_or_default())
+                (self.finished, self.total, self.name) = (finished, total, name(&dst));
+                self.active.remove(&src);
+                warning.map(|w| format!("  warning: {}: {w}", dst.display()))
             }
             Event::Failed {
                 src,
@@ -152,22 +170,55 @@ impl Progress {
                 finished,
                 total,
             } => {
-                let _ = writeln!(err, "\r\x1b[2KFAILED {}: {error}", src.display());
-                (*finished, *total, src.file_name().unwrap_or_default())
+                (self.finished, self.total, self.name) = (finished, total, name(&src));
+                self.active.remove(&src);
+                Some(format!("FAILED {}: {error}", src.display()))
             }
-        };
-        *self.last.lock().unwrap() = total;
-        let _ = write!(
-            err,
-            "\r\x1b[2K{} {finished}/{total} {}",
-            bar(finished, total, 30),
-            name.to_string_lossy()
-        );
+        }
+    }
+
+    fn permille(&self) -> usize {
+        let running: f32 = self.active.values().sum();
+        let done = self.finished as f32 + running;
+        (done / self.total.max(1) as f32 * 1000.0).min(1000.0) as usize
+    }
+
+    fn line(&self) -> String {
+        let p = self.permille();
+        format!(
+            "{} {}% {}/{} {}",
+            bar(p, 1000, 30),
+            p / 10,
+            self.finished,
+            self.total,
+            self.name
+        )
+    }
+}
+
+impl Progress {
+    fn new(c: &Common) -> Self {
+        Self {
+            bar: !c.no_progress && std::io::stderr().is_terminal(),
+            state: Mutex::default(),
+        }
+    }
+
+    fn event(&self, e: Event) {
+        if !self.bar {
+            return convert::print_event(e);
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut err = std::io::stderr().lock();
+        if let Some(l) = state.apply(e) {
+            let _ = writeln!(err, "\r\x1b[2K{l}");
+        }
+        let _ = write!(err, "\r\x1b[2K{}", state.line());
         let _ = err.flush();
     }
 
     fn finish(&self) {
-        if self.bar && *self.last.lock().unwrap() > 0 {
+        if self.bar && self.state.lock().unwrap().total > 0 {
             eprintln!();
         }
     }
@@ -198,12 +249,18 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
         metadata: !c.no_metadata,
         proxies: c.proxies,
         encoder: c.encoder,
+        verify: c.verify,
         ..Options::new(presets::get(&c.preset)?, c.out.clone())
     };
+    let jobs = convert::plan(&files, root, &opts)?;
+    let low_space = convert::check_space(&jobs, &opts)
+        .filter(|s| s.is_short())
+        .map(|s| format!("this may not fit on the output disk: {s}"));
+    if let Some(w) = &low_space {
+        eprintln!("warning: {w}");
+    }
     let progress = Progress::new(c);
-    let rep = convert::run(convert::plan(&files, root, &opts)?, &opts, &|e| {
-        progress.event(e)
-    })?;
+    let mut rep = convert::run(jobs, &opts, &|e| progress.event(e))?;
     progress.finish();
     let json_stdout = c.json.as_deref() == Some(Path::new("-"));
     if opts.dry_run && !json_stdout {
@@ -216,12 +273,16 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     for w in &rep.warnings {
         eprintln!("warning: {w}");
     }
-    let summary = format!(
+    rep.warnings.extend(low_space); // printed before the run; the report should have it too
+    let mut summary = format!(
         "done: {} converted, {} already done, {} failed",
         rep.done.len(),
         rep.skipped.len(),
         rep.failed.len()
     );
+    if opts.verify && !opts.dry_run {
+        summary += &format!(", {} verified", rep.verified());
+    }
     match &c.json {
         Some(p) => {
             let text = serde_json::to_string_pretty(&rep.to_json(&opts))?;
@@ -454,6 +515,30 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_counts_running_files() {
+        let mut s = BarState::default();
+        let at = |f| Event::Progress {
+            src: "a.MOV".into(),
+            fraction: f,
+            total: 2,
+        };
+        s.apply(at(0.5));
+        assert_eq!(s.permille(), 250);
+        let done = Event::Done {
+            src: "a.MOV".into(),
+            dst: "out/a.mp4".into(),
+            warning: Some("w".into()),
+            finished: 1,
+            total: 2,
+        };
+        assert!(s.apply(done).unwrap().contains("warning"));
+        assert_eq!(s.permille(), 500);
+        assert!(s.line().ends_with("50% 1/2 a.mp4"), "{}", s.line());
+    }
+
     #[test]
     fn progress_bar() {
         assert_eq!(super::bar(0, 4, 4), "[----]");
