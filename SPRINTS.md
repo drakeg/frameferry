@@ -138,6 +138,25 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 
 **Not tested:** the Flatpak with a real iPhone (USB) or on a desktop session; the disk space check does not cover the import step of gphoto2 (only ifuse).
 
-## Sprint 6 — Pick, trim and name (next)
+## Sprint 6 — Pick, trim and name (2026-12-26)
 
-**Goal:** Import chosen clips from a phone without the terminal. Stories E1.3, E2.7, E6.1 and E6.2 in [PLAN.md](PLAN.md), plus the Flathub submission.
+**Goal:** Import chosen clips from a phone without the terminal.
+
+- [x] App: **Import from iPhone…** shows previews by day, with photo/video and "New only" filters, day and range selection (Shift-click), sizes, progress and Stop; copies only what was picked, through gphoto2 or ifuse; **Open folder…** does the same for a card or a mounted phone
+- [x] Imported items are remembered once they are converted; copies made for an import are removed after a day, the phone is only read
+- [x] Trim: in and out point with pictures in the app, `--trim FILE=START-END` in the CLI; `original` cuts without re-encoding
+- [x] Join: **More → Join with the video above**, `--join NAME=FILE,FILE`; different sizes, rates, rotations, HDR and missing sound are evened out
+- [x] Name templates in the app and with `--name`: `{name}`, `{date}`, `{time}`, `{n}`, `{preset}`; numbers continue on later runs
+- [x] Guides for eight editors (`docs/guides/`)
+- [x] Flathub: store listing with screenshots, release notes and colors; [docs/flathub.md](docs/flathub.md) with what is left
+- [x] Fixed: the Mac app opened from Finder didn't look in Homebrew's folder for ffmpeg and the other tools; the default output folder ignored the desktop's own name for Videos
+- [ ] Browse and import from a real iPhone on macOS and Linux (owner)
+- [ ] Flathub submission (owner; AI tools may not write it)
+
+**Acceptance:** chosen clips go from the phone to finished files inside the app: met with a simulated phone (the real gphoto2 on a folder).
+
+**Not tested:** a physical iPhone; the new windows on macOS (built in CI only); the guides' steps inside each editor. E6.1 (landing page, demo video) moved to Sprint 7.
+
+## Sprint 7 — 1.0 readiness (next)
+
+**Goal:** Stories E4.4, E1.4 and E6.1 in [PLAN.md](PLAN.md), and a stable CLI contract.

@@ -1080,6 +1080,426 @@ fn thumbnails_of_photos_and_videos() {
 }
 
 /// Sprint 2 acceptance: a 500-item library converts with no failures and re-runs fully incremental.
+/// Clip of `size` at `fps` lasting `secs`, with or without sound.
+fn make_plain(path: &Path, size: &str, fps: u32, secs: u32, sound: bool) {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=s={size}:r={fps}:d={secs}"));
+    if sound {
+        cmd.args(["-f", "lavfi", "-i", &format!("sine=f=440:d={secs}")]);
+        cmd.args(["-c:a", "aac"]);
+    }
+    run_ok(
+        cmd.args(["-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p"])
+            .arg(path),
+    );
+}
+
+fn seconds(path: &Path) -> f64 {
+    frameferry::probe::probe(path).unwrap().duration.unwrap()
+}
+
+fn frames(path: &Path) -> u64 {
+    video_stream(path)["nb_frames"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn trims_every_kind_of_preset() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("in");
+    std::fs::create_dir(&src).unwrap();
+    make_plain(&src.join("a.MOV"), "320x240", 30, 4, true);
+    let before = std::fs::read(src.join("a.MOV")).unwrap();
+    for (preset, file) in [("editor", "a.mp4"), ("prores", "a.mov")] {
+        let out = d.path().join(preset);
+        let args = ["-p", preset, "--trim", "a.mov=0:01-2.5", "--proxies"];
+        let v = convert_json(&src, &out, &args);
+        assert_eq!(v["files"][0]["trim"]["start"], 1.0);
+        assert_eq!(frames(&out.join(file)), 45, "{preset}");
+        assert_eq!(frames(&out.join("Proxy/a.mp4")), 45);
+        assert!(has_audio(&out.join(file)));
+        // same trim: nothing to do; another trim: a new file, the first one stays
+        assert_eq!(convert_json(&src, &out, &args)["summary"]["skipped"], 1);
+        let v = convert_json(&src, &out, &["-p", preset, "--trim", "a.MOV=3-"]);
+        assert_eq!(v["summary"]["converted"], 1);
+        assert_eq!(frames(&out.join(file)), 45);
+    }
+    // the picture really starts at the in point
+    let full = d.path().join("full");
+    convert_json(&src, &full, &[]);
+    let info = frameferry::probe::probe(&full.join("a.mp4")).unwrap();
+    let at = |p: &Path, t| frameferry::thumbs::frame(p, &info, t).unwrap();
+    let cut = at(&d.path().join("editor/a.mp4"), 0.0);
+    let diff = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum::<u64>()
+    };
+    let (same, other) = (
+        diff(&cut, &at(&full.join("a.mp4"), 1.0)),
+        diff(&cut, &at(&full.join("a.mp4"), 0.0)),
+    );
+    assert!(same * 3 < other, "{same} vs {other}");
+    // `original` cuts without re-encoding
+    let out = d.path().join("original");
+    let v = convert_json(&src, &out, &["-p", "original", "--trim", "a.MOV=1-3"]);
+    assert!(v["files"][0]["warning"]
+        .as_str()
+        .unwrap()
+        .contains("without re-encoding"));
+    let t = seconds(&out.join("a.MOV"));
+    assert!((1.9..2.7).contains(&t), "{t}");
+    assert_eq!(video_stream(&out.join("a.MOV"))["codec_name"], "h264");
+    assert_eq!(std::fs::read(src.join("a.MOV")).unwrap(), before);
+}
+
+#[test]
+fn bad_edits_are_refused_before_anything_runs() {
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    for f in ["x/a.MOV", "y/a.MOV", "b.MOV", "p.JPG"] {
+        std::fs::create_dir_all(src.join(f).parent().unwrap()).unwrap();
+        std::fs::write(src.join(f), f).unwrap();
+    }
+    for (args, why) in [
+        (["--trim", "nope.MOV=1-2"], "is not in"),
+        (["--trim", "a.MOV=1-2"], "several files"),
+        (["--trim", "b.MOV=5-2"], "ends before"),
+        (["--trim", "b.MOV"], "FILE=START-END"),
+        (["--trim", "p.JPG=1-2"], "only videos"),
+        (["--join", "j=b.MOV"], "at least two"),
+        (["--join", "j=b.MOV,b.MOV"], "once"),
+        (["--join", "j=b.MOV,p.JPG"], "only videos"),
+        (["--name", "{nope}"], "unknown"),
+        (["--name", "a/b"], "can't contain"),
+    ] {
+        let mut cmd = vec![
+            "convert",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ];
+        cmd.extend(args);
+        let o = ff(&cmd);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            o.status.code() == Some(2) && err.contains(why),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(!out.exists());
+    let o = ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "-n",
+        "--trim",
+        "x/a.MOV=1-2",
+    ]);
+    assert!(o.status.success(), "{o:?}");
+}
+
+#[test]
+fn joins_different_clips() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("in");
+    std::fs::create_dir(&src).unwrap();
+    make_plain(&src.join("wide.MOV"), "640x360", 30, 2, true);
+    make_plain(&src.join("tall.MOV"), "360x640", 60, 2, false);
+    make_clip(&src.join("hdr.MOV"), true); // 322x240, HLG, 2 s
+                                           // a phone held upright: stored sideways with a rotation flag
+    make_plain(&d.path().join("flat.mov"), "640x360", 30, 1, true);
+    run_ok(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+            .arg(d.path().join("flat.mov"))
+            .args(["-c", "copy"])
+            .arg(src.join("turned.MOV")),
+    );
+    assert_eq!(
+        frameferry::probe::probe(&src.join("turned.MOV"))
+            .unwrap()
+            .display_size(),
+        (360, 640)
+    );
+    let join = "Day 1=wide.MOV,tall.MOV,hdr.MOV,turned.MOV";
+    for (preset, file, size) in [
+        ("editor", "Day 1.mp4", (640, 360)),
+        ("shorts", "Day 1.mp4", (1080, 1920)),
+        ("dnxhr", "Day 1.mov", (640, 360)),
+    ] {
+        let out = d.path().join(preset);
+        let args = [
+            "-p",
+            preset,
+            "--join",
+            join,
+            "--trim",
+            "wide.MOV=1-",
+            "--proxies",
+        ];
+        let v = convert_json(&src, &out, &args);
+        assert_eq!(v["summary"]["converted"], 1, "{v:#}");
+        assert_eq!(v["files"][0]["joined"].as_array().unwrap().len(), 4);
+        let s = video_stream(&out.join(file));
+        assert_eq!(
+            (s["width"].as_u64(), s["height"].as_u64()),
+            (Some(size.0), Some(size.1))
+        );
+        assert_eq!(s["r_frame_rate"], "60/1");
+        let t = seconds(&out.join(file));
+        assert!((t - 6.0).abs() < 0.15, "{preset}: {t}");
+        assert!(has_audio(&out.join(file)) && out.join("Proxy/Day 1.mp4").exists());
+        assert_ne!(s["color_transfer"], "arib-std-b67");
+        assert_eq!(convert_json(&src, &out, &args)["summary"]["skipped"], 1);
+    }
+    // turned first: the joined video is upright
+    let out = d.path().join("up");
+    convert_json(&src, &out, &["--join", "up=turned.MOV,wide.MOV"]);
+    let s = video_stream(&out.join("up.mp4"));
+    assert_eq!(
+        (s["width"].as_u64(), s["height"].as_u64()),
+        (Some(360), Some(640))
+    );
+    // clips that aren't joined are converted as usual
+    assert!(out.join("tall.mp4").exists() && !out.join("wide.mp4").exists());
+    // copies can't be joined
+    let o = ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        d.path().join("orig").to_str().unwrap(),
+        "-p",
+        "original",
+        "--join",
+        join,
+    ]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("can't join"));
+}
+
+#[test]
+fn name_templates() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let add = |name: &str, color: &str| {
+        run_ok(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("color={color}:s=64x64"))
+                .args(["-frames:v", "1"])
+                .arg(src.join(name)),
+        );
+    };
+    let has = |n: &str| out.join(n).exists();
+    add("b.jpg", "red");
+    add("c.jpg", "blue");
+    let args = ["--name", "Trip {n}"];
+    convert_json(&src, &out, &args);
+    assert!(has("Trip 001.jpg") && has("Trip 002.jpg"));
+    // a file that sorts first gets the next free number, the others keep theirs
+    add("a.jpg", "green");
+    let kept = std::fs::read(out.join("Trip 001.jpg")).unwrap();
+    let v = convert_json(&src, &out, &args);
+    assert_eq!(
+        (&v["summary"]["converted"], &v["summary"]["skipped"]),
+        (&1.into(), &2.into())
+    );
+    assert!(has("Trip 003.jpg"));
+    assert_eq!(std::fs::read(out.join("Trip 001.jpg")).unwrap(), kept);
+    // without a counter, equal names get a suffix
+    let out2 = d.path().join("out2");
+    convert_json(&src, &out2, &["--name", "{preset}"]);
+    assert!(out2.join("editor.jpg").exists() && out2.join("editor_2.jpg").exists());
+}
+
+/// Puts `script` on PATH as gphoto2 for this process's children; the tests that use it share one.
+#[cfg(target_os = "linux")]
+fn camera() -> &'static Path {
+    use std::os::unix::fs::PermissionsExt;
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        // the real gphoto2 with its folder "camera"; that one has no previews, so make them here
+        let script = format!(
+            r#"#!/bin/bash
+real=/usr/bin/gphoto2
+[[ $1 == --auto-detect ]] && {{ printf 'Model Port\n----\nApple iPhone (PTP mode)   usb:001,005\n'; exit; }}
+[[ -e {0}/locked ]] && {{ echo "*** Error (-53: 'Could not claim the USB device') ***" >&2; exit 1; }}
+prev=
+for a in "$@"; do
+  [[ $prev == --folder ]] && folder=$a
+  if [[ $prev == --get-thumbnail ]]; then
+    made=1
+    [[ $a == *bad* ]] && {{ echo "*** Error (-1: 'Unspecified error') ***" >&2; exit 1; }}
+    ffmpeg -v error -nostdin -f lavfi -i color=red:s=160x120 -frames:v 1 -f mjpeg "${{a%.*}}.jpg"
+  fi
+  prev=$a
+done
+[[ -n ${{made:-}} ]] || exec $real --port disk:{0}/card "$@"
+"#,
+            d.path().display()
+        );
+        let tool = d.path().join("gphoto2");
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for f in ["100APPLE/IMG_0001.JPG", "100APPLE/IMG_0001.MOV", "100APPLE/bad 2.JPG",
+                  "101APPLE/IMG_0001.JPG", "101APPLE/IMG_0003.PNG", "101APPLE/x.AAE"] {
+            let p = d.path().join("card/DCIM").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f.repeat(500)).unwrap();
+        }
+        d
+    })
+    .path()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn browse_and_fetch_with_gphoto2() {
+    use frameferry::device::{live_clips, Device};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if !Path::new("/usr/bin/gphoto2").exists() || !has_ffmpeg() {
+        eprintln!("skipping: gphoto2 not installed");
+        return;
+    }
+    let cam = camera();
+    let path = std::env::var("PATH").unwrap();
+    std::env::set_var("PATH", format!("{}:{path}", cam.display()));
+    let go = AtomicBool::new(false);
+    let dev = Device::open(frameferry::sources::Via::Gphoto2, &go).unwrap();
+    assert_eq!(dev.name, "Apple iPhone");
+    let mut items = dev.list(&go).unwrap();
+    items.sort_by(|a, b| (&a.folder, &a.name).cmp(&(&b.folder, &b.name)));
+    let names: Vec<&str> = items.iter().map(|i| &*i.name).collect();
+    assert_eq!(
+        names,
+        [
+            "IMG_0001.JPG",
+            "IMG_0001.MOV",
+            "bad 2.JPG",
+            "IMG_0001.JPG",
+            "IMG_0003.PNG"
+        ]
+    );
+    assert_eq!(live_clips(&items).len(), 1);
+
+    let mut previews = vec![None; items.len()];
+    dev.thumbs(&items, &go, &mut |i, px| previews[i] = Some(px.is_some()))
+        .unwrap();
+    assert_eq!(previews, [true, true, false, true, true].map(Some));
+
+    // one item is gone by the time it is copied
+    let mut wanted = items.clone();
+    wanted[2].name = "gone.JPG".into();
+    let dest = cam.join("got");
+    let mut last = 0;
+    let got = dev
+        .fetch(&wanted, &dest, &go, &mut |n| {
+            assert!(n >= last);
+            last = n;
+        })
+        .unwrap();
+    assert_eq!((got.files.len(), got.failed.len()), (4, 1), "{got:?}");
+    assert_eq!(got.failed[0].0, 2);
+    for (i, p) in &got.files {
+        let dir = wanted[*i].folder.trim_start_matches('/');
+        let src = cam.join("card").join(dir).join(&wanted[*i].name);
+        assert_eq!(std::fs::read(p).unwrap(), std::fs::read(&src).unwrap());
+        assert!(p.starts_with(dest.join(dir.trim_start_matches("DCIM/"))));
+        let t = |p: &Path| {
+            let t = std::fs::metadata(p).unwrap().modified().unwrap();
+            t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        };
+        assert_eq!(t(p), t(&src));
+    }
+    // nothing of the work folder is left
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+
+    // unplugged halfway: what arrived is kept, everything else is reported
+    let many: Vec<_> = items.iter().cycle().take(40).cloned().collect();
+    let got = dev
+        .fetch(&many, &cam.join("half"), &go, &mut |n| {
+            if n > 0 {
+                std::fs::write(cam.join("locked"), "").unwrap();
+            }
+        })
+        .unwrap();
+    assert!(!got.files.is_empty());
+    assert_eq!(got.files.len() + got.failed.len(), 40);
+
+    std::fs::write(cam.join("locked"), "").unwrap();
+    let e = dev.list(&go).unwrap_err().to_string();
+    assert!(e.contains("Another app"), "{e}");
+    let e = dev.fetch(&items, &cam.join("no"), &go, &mut |_| {});
+    assert!(e.is_err());
+    std::fs::remove_file(cam.join("locked")).unwrap();
+    go.store(true, Ordering::Relaxed);
+    let got = dev
+        .fetch(&items, &cam.join("stop"), &go, &mut |_| {})
+        .unwrap();
+    assert!(got.files.is_empty() && got.failed.is_empty());
+}
+
+#[test]
+fn browse_and_fetch_from_a_folder() {
+    use frameferry::device::{picked_dest, Device};
+    use std::sync::atomic::AtomicBool;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("phone");
+    for (f, day) in [
+        ("100APPLE/IMG_1.HEIC", 1),
+        ("100APPLE/IMG_1.MOV", 3),
+        ("101APPLE/IMG_2.JPG", 2),
+    ] {
+        let p = root.join("DCIM").join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, f).unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(day * 86400);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+    std::fs::write(root.join("notes.jpg"), "outside DCIM").unwrap();
+    let go = AtomicBool::new(false);
+    let dev = Device::open_folder(&root).unwrap();
+    let items = dev.list(&go).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| &*i.name).collect();
+    assert_eq!(
+        names,
+        ["IMG_1.MOV", "IMG_2.JPG", "IMG_1.HEIC"],
+        "newest first"
+    );
+    let dest = picked_dest(&d.path().join("out"));
+    let got = dev.fetch(&items[..2], &dest, &go, &mut |_| {}).unwrap();
+    assert_eq!(got.files[0].1, dest.join("100APPLE/IMG_1.MOV"));
+    assert_eq!(
+        std::fs::read_to_string(&got.files[1].1).unwrap(),
+        "101APPLE/IMG_2.JPG"
+    );
+    assert!(root.join("DCIM/100APPLE/IMG_1.MOV").exists());
+    drop(dev);
+    assert!(root.exists());
+}
+
 #[test]
 #[ignore = "slow; run with: cargo test --release --test cli -- --ignored"]
 fn stress_500_item_library() {

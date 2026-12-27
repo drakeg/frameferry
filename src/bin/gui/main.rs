@@ -1,18 +1,23 @@
 //! FrameFerry desktop app: drop photos/videos (from Photos, Finder or a file manager) or pick them,
 //! then convert each one to the right editor-friendly format.
 
+mod browser;
 #[cfg(target_os = "macos")]
 mod macos;
 mod theme;
 mod thumbs;
+mod trim;
 
 use eframe::egui;
 use frameferry::convert::{self, Event, Kind, Layout, Options, SlowMo};
+use frameferry::device::{self, Imported};
 use frameferry::disk::Space;
+use frameferry::edit::{Join, Template, Trim, Values};
 use frameferry::encoder::Encoder;
 use frameferry::presets::PRESETS;
 use frameferry::settings::{self, Settings};
 use frameferry::sources::{self, media_kind, MediaKind};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -27,6 +32,26 @@ struct Item {
     path: PathBuf,
     kind: Option<MediaKind>,
     status: Status,
+    trim: Trim,
+    /// Continues the video in the row above: both become one file.
+    joined: bool,
+    /// Key to remember when an item from a phone is converted.
+    device_key: Option<String>,
+}
+
+impl Item {
+    fn is_video(&self) -> bool {
+        self.kind == Some(MediaKind::Video)
+    }
+}
+
+/// What a row's menu asked for.
+enum RowAction {
+    Remove(usize),
+    Trim(usize),
+    Join(usize, bool),
+    /// Swap this row with the one below.
+    Swap(usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -66,6 +91,12 @@ struct App {
     saved: Settings,
     thumbs: thumbs::Thumbs,
     low_space: Option<Space>,
+    names: String,
+    imported: Imported,
+    browser: Option<browser::Browser>,
+    /// Device threads that were told to stop.
+    closing: Vec<std::thread::JoinHandle<()>>,
+    trim: Option<trim::TrimWindow>,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -73,11 +104,11 @@ fn default_out_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| ".".into());
     let movies = if cfg!(target_os = "macos") {
-        "Movies"
+        home.join("Movies")
     } else {
-        "Videos"
+        settings::videos_dir().unwrap_or_else(|| home.join("Videos"))
     };
-    home.join(movies).join("FrameFerry")
+    movies.join("FrameFerry")
 }
 
 impl App {
@@ -90,10 +121,17 @@ impl App {
         let s = settings::default_path()
             .map(|p| Settings::load(&p))
             .unwrap_or_default();
+        let out_dir = s.out_dir.clone().unwrap_or_else(default_out_dir);
+        {
+            // originals picked from a phone in earlier sessions
+            let dir = out_dir.clone();
+            std::thread::spawn(move || device::remove_stale_picks(&dir));
+        }
+        let imported = settings::default_path().map(|p| p.with_file_name("imported.json"));
         Self {
             items: vec![],
             preset: PRESETS.iter().position(|p| p.name == s.preset).unwrap_or(0),
-            out_dir: s.out_dir.clone().unwrap_or_else(default_out_dir),
+            out_dir,
             date_folders: s.date_folders,
             keep_hdr: s.keep_hdr,
             slomo: s.slomo,
@@ -104,6 +142,11 @@ impl App {
             proxies: s.proxies,
             hardware: s.hardware,
             verify: s.verify,
+            names: s.names.clone(),
+            imported: Imported::load(imported),
+            browser: None,
+            closing: vec![],
+            trim: None,
             cancel: Arc::default(),
             saved: s,
             thumbs: thumbs::Thumbs::new(&cc.egui_ctx),
@@ -122,6 +165,11 @@ impl App {
             proxies: self.proxies,
             hardware: self.hardware,
             verify: self.verify,
+            names: if self.template().is_ok() {
+                self.names.trim().into()
+            } else {
+                self.saved.names.clone() // still being typed
+            },
         };
         if now != self.saved {
             if let Some(p) = settings::default_path() {
@@ -179,6 +227,9 @@ impl App {
                     path: f,
                     kind,
                     status: Status::Queued,
+                    trim: Trim::default(),
+                    joined: false,
+                    device_key: None,
                 });
             }
         }
@@ -233,17 +284,132 @@ impl App {
         }
     }
 
+    /// The chosen output names; `None` keeps the original ones.
+    fn template(&self) -> Result<Option<Template>, String> {
+        if self.names.trim().is_empty() {
+            return Ok(None);
+        }
+        Template::parse(&self.names)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Rows grouped into output files: a video with the videos joined to it, or a single item.
+    fn groups(&self) -> Vec<std::ops::Range<usize>> {
+        let mut groups: Vec<std::ops::Range<usize>> = vec![];
+        for (i, item) in self.items.iter().enumerate() {
+            match groups.last_mut() {
+                Some(g) if item.joined => g.end = i + 1,
+                _ => groups.push(i..i + 1),
+            }
+        }
+        groups
+    }
+
+    /// Groups that still have something to convert.
+    fn todo(&self) -> Vec<std::ops::Range<usize>> {
+        self.groups()
+            .into_iter()
+            .filter(|g| {
+                let rows = &self.items[g.clone()];
+                rows.iter().all(|i| i.kind.is_some())
+                    && rows.iter().any(|i| !matches!(i.status, Status::Done(_)))
+            })
+            .collect()
+    }
+
+    /// The whole group has to be converted again after an edit.
+    fn requeue(&mut self, row: usize) {
+        if let Some(g) = self.groups().into_iter().find(|g| g.contains(&row)) {
+            for i in &mut self.items[g] {
+                i.status = Status::Queued;
+            }
+        }
+    }
+
+    fn row_action(&mut self, a: RowAction, ctx: &egui::Context) {
+        match a {
+            RowAction::Remove(i) => {
+                self.requeue(i);
+                self.thumbs.forget(&self.items[i].path);
+                let gone = self.items.remove(i);
+                // the next clip takes the place of a removed first one
+                if let Some(next) = self.items.get_mut(i).filter(|_| !gone.joined) {
+                    next.joined = false;
+                }
+            }
+            RowAction::Trim(i) => {
+                let item = &self.items[i];
+                match trim::TrimWindow::open(ctx, &item.path, item.trim) {
+                    Ok(w) => self.trim = Some(w),
+                    Err(e) => self.message = e,
+                }
+            }
+            RowAction::Join(i, on) => {
+                self.requeue(i);
+                self.items[i].joined = on;
+                self.requeue(i);
+            }
+            RowAction::Swap(i) => {
+                self.requeue(i);
+                self.requeue(i + 1);
+                self.items.swap(i, i + 1);
+                // the joins belong to the places, not to the clips
+                let (a, b) = (self.items[i].joined, self.items[i + 1].joined);
+                (self.items[i].joined, self.items[i + 1].joined) = (b, a);
+            }
+        }
+        // only videos can be joined, and only to a video
+        for i in 0..self.items.len() {
+            let ok = i > 0 && self.items[i].is_video() && self.items[i - 1].is_video();
+            self.items[i].joined &= ok;
+        }
+    }
+
+    fn open_browser(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
+        self.close_browser();
+        // two threads must not use the phone at the same time
+        for t in self.closing.drain(..) {
+            let _ = t.join();
+        }
+        self.browser = Some(browser::Browser::open(ctx, folder));
+    }
+
+    fn close_browser(&mut self) {
+        self.closing.retain(|t| !t.is_finished());
+        self.closing
+            .extend(self.browser.take().and_then(browser::Browser::close));
+    }
+
     /// `anyway` skips the free-space check.
     fn start(&mut self, ctx: &egui::Context, anyway: bool) {
-        let files: Vec<PathBuf> = self
-            .items
-            .iter()
-            .filter(|i| i.kind.is_some() && !matches!(i.status, Status::Done(_)))
-            .map(|i| i.path.clone())
-            .collect();
-        if files.is_empty() {
+        let names = match self.template() {
+            Ok(n) => n,
+            Err(e) => {
+                self.message = format!("File names: {e}.");
+                return;
+            }
+        };
+        let todo = self.todo();
+        if todo.is_empty() {
             self.message = "Nothing to convert.".into();
             return;
+        }
+        let (mut files, mut joins, mut trims) = (vec![], vec![], HashMap::new());
+        for g in &todo {
+            let rows = &self.items[g.clone()];
+            let clips: Vec<PathBuf> = rows.iter().map(|i| i.path.clone()).collect();
+            for i in rows.iter().filter(|i| !i.trim.is_empty()) {
+                trims.insert(i.path.clone(), i.trim);
+            }
+            files.extend(clips.iter().cloned());
+            if clips.len() > 1 {
+                let stem = clips[0].file_stem().unwrap_or_default().to_string_lossy();
+                joins.push(Join {
+                    name: format!("{stem}_joined"),
+                    clips,
+                });
+            }
         }
         self.cancel = Arc::default();
         let opts = Options {
@@ -263,11 +429,14 @@ impl App {
                 Encoder::Software
             },
             verify: self.verify,
+            trims,
+            joins,
+            names,
             cancel: Some(self.cancel.clone()),
             ..Options::new(&PRESETS[self.preset], self.out_dir.clone())
         };
         let (tx, rx) = channel();
-        let total = files.len();
+        let total = todo.len();
         let queued = files.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -302,16 +471,23 @@ impl App {
     }
 
     fn poll(&mut self) {
+        // events name the first clip of a joined video; its other rows follow
+        let groups = self.groups();
         let Some((rx, finished, total)) = &mut self.running else {
             return;
         };
+        let set = |items: &mut [Item], src: &Path, status: Status| {
+            let g = groups.iter().find(|g| items[g.start].path == src);
+            for i in g.cloned().into_iter().flatten() {
+                items[i].status = status.clone();
+            }
+        };
+        let mut converted: Vec<PathBuf> = vec![];
         let mut done_running = false;
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 Msg::Progress(Event::Progress { src, fraction, .. }) => {
-                    if let Some(i) = self.items.iter_mut().find(|i| i.path == src) {
-                        i.status = Status::Working(fraction);
-                    }
+                    set(&mut self.items, &src, Status::Working(fraction));
                 }
                 Msg::LowSpace(space) => {
                     self.message = format!("Not started: {space}.");
@@ -325,9 +501,8 @@ impl App {
                     ..
                 }) => {
                     *finished = n;
-                    if let Some(i) = self.items.iter_mut().find(|i| i.path == src) {
-                        i.status = Status::Done(dst);
-                    }
+                    set(&mut self.items, &src, Status::Done(dst));
+                    converted.push(src);
                 }
                 Msg::Progress(Event::Failed {
                     src,
@@ -336,15 +511,12 @@ impl App {
                     ..
                 }) => {
                     *finished = n;
-                    if let Some(i) = self.items.iter_mut().find(|i| i.path == src) {
-                        i.status = Status::Failed(error);
-                    }
+                    set(&mut self.items, &src, Status::Failed(error));
                 }
                 Msg::Finished { cancelled } => {
-                    let failed = self
-                        .items
+                    let failed = groups
                         .iter()
-                        .filter(|i| matches!(i.status, Status::Failed(_)))
+                        .filter(|g| matches!(self.items[g.start].status, Status::Failed(_)))
                         .count();
                     self.message = if cancelled {
                         format!("Stopped after {finished} of {total}.")
@@ -361,6 +533,17 @@ impl App {
                 }
             }
         }
+        for g in groups {
+            if converted.contains(&self.items[g.start].path) {
+                for i in &self.items[g] {
+                    if let Some(k) = i.device_key.clone() {
+                        if let Err(e) = self.imported.add(k) {
+                            self.message = format!("Couldn't remember what was imported: {e}");
+                        }
+                    }
+                }
+            }
+        }
         if done_running {
             self.running = None;
             for i in &mut self.items {
@@ -372,11 +555,36 @@ impl App {
     }
 
     fn target_label(&self, item: &Item) -> String {
-        match convert::target(&item.path, &PRESETS[self.preset]) {
+        let trim = if item.trim.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", item.trim)
+        };
+        let kind = match convert::target(&item.path, &PRESETS[self.preset]) {
             Ok((ext, Kind::Copy)) => format!("copy as {ext}"),
             Ok((ext, _)) => format!("to {ext}"),
             Err(_) => "not a photo or video".into(),
-        }
+        };
+        kind + &trim
+    }
+
+    /// First output name with the current template.
+    fn name_example(&self, t: &Template) -> String {
+        let first = self.items.iter().find(|i| i.kind.is_some());
+        let stem = first
+            .and_then(|i| i.path.file_stem())
+            .map_or_else(|| "IMG_0001".into(), |s| s.to_string_lossy().into_owned());
+        let taken: chrono::DateTime<chrono::Local> = first
+            .and_then(|i| std::fs::metadata(&i.path).ok()?.modified().ok())
+            .map_or_else(chrono::Local::now, Into::into);
+        t.render(
+            &Values {
+                name: &stem,
+                taken: taken.naive_local(),
+                preset: PRESETS[self.preset].name,
+            },
+            1,
+        )
     }
 }
 
@@ -390,6 +598,14 @@ fn open_in_file_manager(path: &Path) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // unmounts a phone that was mounted for browsing
+        self.close_browser();
+        for t in self.closing.drain(..) {
+            let _ = t.join();
+        }
+    }
+
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.poll();
@@ -422,7 +638,9 @@ impl eframe::App for App {
                 false
             }
         };
-        let busy = self.running.is_some();
+        // what is being copied belongs to the current output folder
+        let busy =
+            self.running.is_some() || self.browser.as_ref().is_some_and(|b| b.is_importing());
 
         let vis = root.visuals().clone();
         let mut act: Option<Action> = None;
@@ -459,6 +677,7 @@ impl eframe::App for App {
                         ui.menu_button("File", |ui| {
                             for (a, label) in [
                                 (Action::AddFiles, "Add Files…  Ctrl+O"),
+                                (Action::Browse, "Import from iPhone…  Ctrl+I"),
                                 (Action::ChooseOut, "Choose Output Folder…"),
                                 (Action::RevealOut, "Show Output Folder  Ctrl+Shift+O"),
                                 (Action::Convert, "Convert  Ctrl+Enter"),
@@ -519,6 +738,16 @@ impl eframe::App for App {
                             act = Some(Action::AddFromPhotos);
                         }
                         if ui
+                            .add_enabled(
+                                !busy && self.browser.is_none(),
+                                egui::Button::new("Import from iPhone…"),
+                            )
+                            .on_hover_text("Choose photos and videos on an iPhone or iPad connected by USB")
+                            .clicked()
+                        {
+                            act = Some(Action::Browse);
+                        }
+                        if ui
                             .add_enabled(!busy, theme::primary("Add Files…"))
                             .clicked()
                         {
@@ -558,19 +787,15 @@ impl eframe::App for App {
                     }
                     ui.label(egui::RichText::new(&self.message).weak());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let todo = self
-                            .items
-                            .iter()
-                            .filter(|i| i.kind.is_some() && !matches!(i.status, Status::Done(_)))
-                            .count();
-                        let label = if busy {
+                        let todo = self.todo().len();
+                        let label = if self.running.is_some() {
                             "Converting…".to_string()
                         } else if todo == 0 {
                             "Convert".to_string()
                         } else {
                             format!("Convert {todo} item{}", if todo == 1 { "" } else { "s" })
                         };
-                        if busy {
+                        if self.running.is_some() {
                             let stopping = self.cancel.load(Ordering::Relaxed);
                             let label = if stopping { "Stopping…" } else { "Stop" };
                             if ui
@@ -582,7 +807,7 @@ impl eframe::App for App {
                         }
                         if ui
                             .add_enabled(
-                                !busy && ready,
+                                !busy && ready && self.browser.is_none(),
                                 theme::primary(&label).min_size(egui::vec2(170.0, 34.0)),
                             )
                             .clicked()
@@ -654,6 +879,44 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     theme::card(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        theme::section_title(ui, "File names");
+                        ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.names)
+                                .hint_text("Same as the original")
+                                .desired_width(f32::INFINITY),
+                        );
+                        match self.template() {
+                            Ok(Some(t)) => {
+                                let e = format!("For example: {}", self.name_example(&t));
+                                ui.label(egui::RichText::new(e).small().weak());
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                ui.label(egui::RichText::new(e).small().color(theme::RED));
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (token, what) in [
+                                ("{name}", "Original name"),
+                                ("{date}", "Date taken, like 2026-12-26"),
+                                ("{time}", "Time taken, like 143005"),
+                                ("{n}", "Number: 001, 002, …"),
+                            ] {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(token).small())
+                                    .on_hover_text(what)
+                                    .clicked()
+                                {
+                                    self.names += token;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    theme::card(ui).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         theme::section_title(ui, "Options");
                         ui.add_enabled_ui(!busy, |ui| {
                             ui.checkbox(&mut self.date_folders, "Sort into date folders");
@@ -678,7 +941,8 @@ impl eframe::App for App {
                 });
             });
 
-        // ---- queue ----
+        // ---- device browser or queue ----
+        let mut browsed = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -686,6 +950,10 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(root, |ui| {
+                if let Some(b) = &mut self.browser {
+                    browsed = b.ui(ui, &self.imported, &self.out_dir);
+                    return;
+                }
                 if !self.items.is_empty() {
                     ui.horizontal(|ui| {
                         theme::section_title(ui, "Queue");
@@ -749,9 +1017,9 @@ impl eframe::App for App {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 let w = if cfg!(target_os = "macos") {
-                                    320.0
+                                    405.0
                                 } else {
-                                    150.0
+                                    264.0
                                 };
                                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                                 if ui
@@ -759,6 +1027,12 @@ impl eframe::App for App {
                                     .clicked()
                                 {
                                     act = Some(Action::AddFiles);
+                                }
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Import from iPhone…"))
+                                    .clicked()
+                                {
+                                    act = Some(Action::Browse);
                                 }
                                 if cfg!(target_os = "macos")
                                     && ui
@@ -774,16 +1048,20 @@ impl eframe::App for App {
                         });
                         return;
                     }
-                    let mut remove = None;
+                    let mut row = None;
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for (idx, item) in self.items.iter().enumerate() {
+                                let next = self.items.get(idx + 1);
                                 theme::card(ui)
                                     .inner_margin(egui::Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
+                                            if item.joined {
+                                                ui.add_space(22.0);
+                                            }
                                             self.preview(ui, item);
                                             match item.kind {
                                                 Some(MediaKind::Photo) => {
@@ -794,6 +1072,12 @@ impl eframe::App for App {
                                                 }
                                                 None => theme::pill(ui, "UNKNOWN", theme::AMBER),
                                             };
+                                            if item.joined {
+                                                theme::pill(ui, "JOINED", theme::ACCENT)
+                                                    .on_hover_text(
+                                                        "Follows the video above in the same file",
+                                                    );
+                                            }
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 1.0;
                                                 ui.add_space(5.0);
@@ -830,8 +1114,18 @@ impl eframe::App for App {
                                                         .on_hover_text("Remove from list")
                                                         .clicked()
                                                     {
-                                                        remove = Some(idx);
+                                                        row = Some(RowAction::Remove(idx));
                                                     }
+                                                    ui.add_enabled_ui(!busy, |ui| {
+                                                        let above = idx
+                                                            .checked_sub(1)
+                                                            .map(|i| &self.items[i]);
+                                                        if let Some(a) =
+                                                            row_menu(ui, idx, item, above, next)
+                                                        {
+                                                            row = Some(a);
+                                                        }
+                                                    });
                                                     match &item.status {
                                                         Status::Queued if busy => {
                                                             theme::pill(
@@ -893,15 +1187,44 @@ impl eframe::App for App {
                                 ui.add_space(4.0);
                             }
                         });
-                    if let Some(i) = remove {
-                        self.thumbs.forget(&self.items[i].path);
-                        self.items.remove(i);
+                    if let Some(a) = row {
+                        self.row_action(a, ctx);
                     }
                 });
             });
 
+        match browsed {
+            Some(browser::Outcome::Close) => self.close_browser(),
+            Some(browser::Outcome::Open(folder)) => self.open_browser(ctx, folder),
+            Some(browser::Outcome::Imported(files, problem)) => {
+                self.close_browser();
+                self.add_paths(files.iter().map(|(p, _)| p.clone()));
+                for (path, key) in files {
+                    if let Some(i) = self.items.iter_mut().find(|i| i.path == path) {
+                        i.device_key = Some(key);
+                    }
+                }
+                if !problem.is_empty() {
+                    self.message += &format!(" {problem}");
+                }
+            }
+            None => {}
+        }
         if let Some(a) = act {
             self.do_action(a, ctx);
+        }
+        if let Some(result) = self.trim.as_mut().and_then(|w| w.show(ctx)) {
+            let path = self.trim.take().map(|w| w.path);
+            let at = self
+                .items
+                .iter()
+                .position(|i| Some(&i.path) == path.as_ref());
+            if let (Some(t), Some(i)) = (result, at) {
+                if self.items[i].trim != t {
+                    self.items[i].trim = t;
+                    self.requeue(i);
+                }
+            }
         }
         self.about_window(ctx);
         self.low_space_window(ctx);
@@ -921,6 +1244,7 @@ pub enum Action {
     Issues,
     About,
     Quit,
+    Browse,
 }
 
 impl Action {
@@ -937,6 +1261,7 @@ impl Action {
             Issues,
             About,
             Quit,
+            Browse,
         ]
         .into_iter()
         .find(|a| *a as isize == t)
@@ -952,6 +1277,8 @@ fn shortcut_action(ctx: &egui::Context) -> Option<Action> {
             Some(Action::RevealOut)
         } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::O)) {
             Some(Action::AddFiles)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::I)) {
+            Some(Action::Browse)
         } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Enter)) {
             Some(Action::Convert)
         } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Q)) {
@@ -964,8 +1291,11 @@ fn shortcut_action(ctx: &egui::Context) -> Option<Action> {
 
 impl App {
     fn do_action(&mut self, a: Action, ctx: &egui::Context) {
-        let busy = self.running.is_some();
+        let busy = self.running.is_some()
+            || self.trim.is_some()
+            || self.browser.as_ref().is_some_and(|b| b.is_importing());
         match a {
+            Action::Browse if !busy && self.browser.is_none() => self.open_browser(ctx, None),
             Action::AddFiles if !busy => {
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title("Choose photos or videos")
@@ -990,7 +1320,11 @@ impl App {
                 let _ = std::fs::create_dir_all(&self.out_dir);
                 open_in_file_manager(&self.out_dir);
             }
-            Action::Convert if !busy && self.items.iter().any(|i| i.kind.is_some()) => {
+            Action::Convert
+                if !busy
+                    && self.browser.is_none()
+                    && self.items.iter().any(|i| i.kind.is_some()) =>
+            {
                 self.start(ctx, false)
             }
             Action::Clear if !busy => {
@@ -1092,6 +1426,43 @@ impl App {
     }
 }
 
+/// The "More" menu of a row.
+fn row_menu(
+    ui: &mut egui::Ui,
+    idx: usize,
+    item: &Item,
+    above: Option<&Item>,
+    below: Option<&Item>,
+) -> Option<RowAction> {
+    let mut act = None;
+    ui.menu_button("More", |ui| {
+        let mut entry = |label: &str, on: bool, a: RowAction| {
+            if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                act = Some(a);
+                ui.close();
+            }
+        };
+        entry("Trim…", item.is_video(), RowAction::Trim(idx));
+        if item.joined {
+            entry(
+                "Separate from the video above",
+                true,
+                RowAction::Join(idx, false),
+            );
+        } else {
+            let ok = item.is_video() && above.is_some_and(Item::is_video);
+            entry("Join with the video above", ok, RowAction::Join(idx, true));
+        }
+        entry(
+            "Move up",
+            above.is_some(),
+            RowAction::Swap(idx.saturating_sub(1)),
+        );
+        entry("Move down", below.is_some(), RowAction::Swap(idx));
+    });
+    act
+}
+
 fn open_url(url: &str) {
     let opener = if cfg!(target_os = "macos") {
         "open"
@@ -1116,6 +1487,8 @@ fn slomo_label(s: SlowMo) -> &'static str {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "macos")]
+    sources::add_tool_folders();
     let args: Vec<PathBuf> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)

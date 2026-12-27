@@ -17,6 +17,7 @@ iPhones shoot HEIC stills and variable-frame-rate HEVC (often HDR/Dolby Vision) 
 - **Fixes the iPhone quirks:** constant frame rate, HDR→SDR tone-mapping (or `--keep-hdr`), rotation, even dimensions, HEIC → JPEG/TIFF/PNG (via `sips` on macOS with an ffmpeg fallback, `heif-convert` or ffmpeg on Linux). Photo vs. video is decided by file contents, so a clip with the wrong extension is still treated as video.
 - **Dolby Vision and Cinematic clips:** Dolby Vision is detected; re-encoding keeps the HLG/HDR10 base layer (tone-mapped or `--keep-hdr`) and the report warns that the Dolby Vision layer was dropped — use `-p original` to keep it. Cinematic-mode clips convert their main picture track; the depth/disparity track is left out.
 - **Live Photos:** keep both parts, only the still, or only the motion clip.
+- **Pick, trim, join, name:** choose items on a connected iPhone in the app, keep part of a clip, make one video out of several, and name files with templates like `{date}_{name}`.
 - **Edit proxies:** `--proxies` adds a small H.264 copy of every video in a `Proxy` folder next to it.
 - **Checked copies:** `--verify` compares every plain copy with its original by SHA-256, including copies from earlier runs.
 - **Incremental and safe:** originals and files FrameFerry didn't make are never overwritten; a manifest skips anything already converted; outputs are written atomically.
@@ -29,6 +30,14 @@ frameferry-gui
 ```
 
 Drag photos or videos straight out of **Photos**, Finder or your Linux file manager onto the window (folders work too), click **Add Files…**, or on macOS select items in Photos and click **Add from Photos**. Each item is detected as a photo or video by its contents, shown with a preview and the format it will become, and converted with the selected preset into `~/Movies/FrameFerry` (macOS) or `~/Videos/FrameFerry` (Linux).
+
+**Import from iPhone:** connect the phone by USB, unlock it, tap *Trust* and click **Import from iPhone…**. Tick single items, whole days or a range (Shift-click). *New only* hides what you imported before. This needs `gphoto2` (or `ifuse`); nothing on the phone is changed. The copied originals stay in a hidden folder in your output folder (`.frameferry/picked`) until the app is started a day or more later. **Open folder…** in the same view browses a memory card or mounted phone.
+
+**Trim and join:** **More → Trim…** on a video sets its start and end. **More → Join with the video above** writes both as one file; the first clip sets the size, and clips of another shape get a blurred background.
+
+**File names:** `{date}_{name}`, `Florida {n}` and so on; an example is shown while you type.
+
+Which preset for which editor: see the [editor guides](docs/guides/README.md).
 
 ### App bundle (macOS) and menu entry (Linux)
 
@@ -86,6 +95,9 @@ frameferry presets   # list presets
 
 Add `--dry-run` to preview, `-j 4` for more parallel work, `--force` to redo files.
 
+- **Trim:** `--trim IMG_0001.MOV=0:05-1:20` keeps that part; leave out either end (`0:05-`). Repeat it for more clips. With `-p original` the clip is cut without re-encoding.
+- **Join:** `--join "Day 1=IMG_0001.MOV,IMG_0002.MOV"` writes one video, in that order, at up to 60 fps. Works together with `--trim`; not with `-p original`.
+- **Names:** `--name "{date}_{name}"` with `{name}`, `{date}`, `{time}`, `{n}` (counter; `{n:4}` for four digits) and `{preset}`. Files converted before keep their names.
 - **Progress and reports:** a progress bar shows on the terminal, including how far the current files are (`--no-progress` for one line per file). `--json report.json` writes every file's source, destination, status, checksum (with `--verify`), error/warning and time; `--json -` prints it to stdout.
 - **Slo-mo (120/240 fps):** `--slomo keep` (default) keeps the high frame rate so your editor can slow it down; `--slomo slow` bakes in slow motion at 30 fps (every frame kept, audio dropped); `--slomo realtime` plays at normal speed capped at 60 fps.
 - **Hardware encoding:** `--encoder auto` uses VideoToolbox, NVENC or VAAPI for the H.264 presets when it really works on your computer, and software otherwise. The default is `software` (best quality for the size).

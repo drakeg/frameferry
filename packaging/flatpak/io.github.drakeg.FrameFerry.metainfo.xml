@@ -4,17 +4,50 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <name>FrameFerry</name>
-  <summary>Convert iPhone and iPad photos and videos into editor-friendly files</summary>
+  <summary>iPhone media for video editors</summary>
   <description>
-    <p>FrameFerry pulls photos and videos from an iPhone, iPad or a folder and converts HEIC, HEVC, HDR and
-    Dolby Vision media into files that video editors open cleanly: H.264 MP4 with constant frame rate and
-    JPEG stills, with dates and GPS kept.</p>
+    <p>FrameFerry copies photos and videos from an iPhone, iPad or folder and converts them into files
+    that video editors open cleanly. Originals are never changed.</p>
+    <ul>
+      <li>Browse a connected iPhone and import only what you pick</li>
+      <li>Trim clips, join them into one video and name files by date or number</li>
+      <li>Constant frame rate, HDR to SDR, and HEIC photos to JPEG, TIFF or PNG</li>
+      <li>Presets for common editors, including one that DaVinci Resolve reads on Linux</li>
+      <li>Vertical clips for Shorts, Reels and TikTok</li>
+      <li>Dates and locations are kept</li>
+    </ul>
   </description>
   <launchable type="desktop-id">io.github.drakeg.FrameFerry.desktop</launchable>
   <url type="homepage">https://github.com/drakeg/frameferry</url>
+  <url type="bugtracker">https://github.com/drakeg/frameferry/issues</url>
+  <url type="help">https://github.com/drakeg/frameferry/tree/main/docs/guides</url>
+  <url type="vcs-browser">https://github.com/drakeg/frameferry</url>
   <developer id="io.github.drakeg"><name>Greg Drake</name></developer>
+  <branding>
+    <color type="primary" scheme_preference="light">#a9c8fb</color>
+    <color type="primary" scheme_preference="dark">#1b4a96</color>
+  </branding>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Pick photos and videos on a connected iPhone</caption>
+      <image>https://raw.githubusercontent.com/drakeg/frameferry/v0.5.0/assets/screenshots/browse.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Convert everything with one preset</caption>
+      <image>https://raw.githubusercontent.com/drakeg/frameferry/v0.5.0/assets/screenshots/queue.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Keep only the part of a clip you need</caption>
+      <image>https://raw.githubusercontent.com/drakeg/frameferry/v0.5.0/assets/screenshots/trim.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2026-12-26">
+      <description>
+        <p>Import chosen items from a connected iPhone, trim and join clips, and name files with templates.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-25"/>
     <release version="0.3.0" date="2026-12-22"/>
     <release version="0.2.0" date="2026-12-20"/>

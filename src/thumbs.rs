@@ -1,7 +1,7 @@
 //! Small square previews for the desktop app, made with the same tools as the conversions.
 
 use crate::convert::tonemap_filter;
-use crate::probe::probe;
+use crate::probe::{probe, VideoInfo};
 use crate::sources::{ext_of, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -69,7 +69,37 @@ pub fn thumbnail(path: &Path, kind: MediaKind) -> Result<Vec<u8>> {
     grab(path, 0.0, None, "")
 }
 
+/// A preview from a small JPEG, such as the ones a phone keeps for its photos and videos.
+pub fn small_jpeg(path: &Path) -> Result<Vec<u8>> {
+    grab(path, 0.0, None, "")
+}
+
+/// Width and height of a trim preview in pixels.
+pub const FRAME: usize = 320;
+
+/// The whole picture at `at` seconds, centered on black: `FRAME` x `FRAME` RGBA pixels.
+pub fn frame(path: &Path, info: &VideoInfo, at: f64) -> Result<Vec<u8>> {
+    // the very end has no frame to show
+    let last = info.duration.map_or(at, |d| (d - 0.1).max(0.0));
+    let map = format!("0:{}", info.index);
+    let pre = if info.hdr { tonemap_filter() } else { "" };
+    let sep = if pre.is_empty() { "" } else { "," };
+    let vf = format!(
+        "{pre}{sep}scale={FRAME}:{FRAME}:force_original_aspect_ratio=decrease,\
+         pad={FRAME}:{FRAME}:(ow-iw)/2:(oh-ih)/2"
+    );
+    pixels(path, at.min(last), Some(&map), &vf, FRAME)
+}
+
 fn grab(path: &Path, at: f64, map: Option<&str>, pre: &str) -> Result<Vec<u8>> {
+    let sep = if pre.is_empty() { "" } else { "," };
+    let vf = format!(
+        "{pre}{sep}scale={SIDE}:{SIDE}:force_original_aspect_ratio=increase,crop={SIDE}:{SIDE}"
+    );
+    pixels(path, at, map, &vf, SIDE)
+}
+
+fn pixels(path: &Path, at: f64, map: Option<&str>, vf: &str, side: usize) -> Result<Vec<u8>> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
     if at > 0.0 {
@@ -79,18 +109,14 @@ fn grab(path: &Path, at: f64, map: Option<&str>, pre: &str) -> Result<Vec<u8>> {
     if let Some(m) = map {
         cmd.args(["-map", m]);
     }
-    let sep = if pre.is_empty() { "" } else { "," };
-    let vf = format!(
-        "{pre}{sep}scale={SIDE}:{SIDE}:force_original_aspect_ratio=increase,crop={SIDE}:{SIDE}"
-    );
     let out = cmd
-        .args(["-vf", &vf, "-frames:v", "1"])
+        .args(["-vf", vf, "-frames:v", "1"])
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .context("ffmpeg not found")?;
-    if out.stdout.len() != SIDE * SIDE * 4 {
+    if out.stdout.len() != side * side * 4 {
         bail!("no preview for {}", path.display());
     }
     Ok(out.stdout)

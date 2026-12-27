@@ -31,7 +31,7 @@ The product plan: goals, epics, stories and the sprint roadmap. [SPRINTS.md](SPR
 | **E1** | **Import** | | | | |
 | E1.1 | Import from a folder, a USB device or Photos | All three sources convert, re-runs are incremental | L | 1–2 | Done (device: not yet run on hardware) |
 | E1.2 | Drag from Photos and get originals | A dragged video arrives as a video | M | 3 | Built; drag needs a manual check |
-| E1.3 | Browse a connected iPhone in the app and pick items | Thumbnails by date, "new only" filter, import selected | L | 6 | Backlog |
+| E1.3 | Browse a connected iPhone in the app and pick items | Thumbnails by date, "new only" filter, import selected | L | 6 | Built and tested with gphoto2; real iPhone run pending |
 | E1.4 | Import from Android/cameras over USB or SD card | DCIM of a non-Apple device converts | M | 7 | Backlog |
 | **E2** | **Conversion** | | | | |
 | E2.1 | Presets for the main editors | Codec, audio, CFR and SDR verified by ffprobe | L | 1 | Done |
@@ -40,7 +40,7 @@ The product plan: goals, epics, stories and the sprint roadmap. [SPRINTS.md](SPR
 | E2.4 | Lighter files for older computers | Capped at 4K/60 | S | 4 | Done |
 | E2.5 | Edit proxies | Same frame count as the full-size file; can be added later | M | 4 | Done |
 | E2.6 | Hardware encoding with a safe fallback | Unavailable or failing hardware still gives a good file | M | 4 | Built; needs runs on real GPUs/Macs |
-| E2.7 | Trim, join and rename on import | In/out points per clip; name templates | L | 6 | Backlog |
+| E2.7 | Trim, join and rename on import | In/out points per clip; name templates | L | 6 | Done |
 | **E3** | **Safety** | | | | |
 | E3.1 | Never overwrite an original or an unrelated file | Converting into the source folder leaves every original identical | M | 4 | Done |
 | E3.2 | Stop a run cleanly | Stop ends within a second and leaves no partial files | S | 4 | Done |
@@ -55,10 +55,10 @@ The product plan: goals, epics, stories and the sprint roadmap. [SPRINTS.md](SPR
 | E5.1 | Release pipeline | A tag builds all packages with checksums | L | 3 | Built; never run |
 | E5.2 | One-command install | `brew install` works on a clean machine | M | 5 | Blocked: tap repo and token |
 | E5.3 | Notarized Mac app | Opens without a Gatekeeper warning | M | 5 | Blocked: Apple Developer ID |
-| E5.4 | Flatpak on Flathub | Builds on Linux, then submitted | M | 5 | Built and smoke-tested in CI; Flathub submission pending |
+| E5.4 | Flatpak on Flathub | Builds on Linux, then submitted | M | 5–6 | App side ready; the submission must be written by a person ([docs/flathub.md](docs/flathub.md)) |
 | **E6** | **Audience** (runs alongside, never blocks) | | | | |
-| E6.1 | Landing page and demo video | Install steps and a before/after clip | M | 6 | Backlog |
-| E6.2 | Editor guides | One page per editor: preset and import steps | S | 6 | Backlog |
+| E6.1 | Landing page and demo video | Install steps and a before/after clip | M | 7 | Backlog |
+| E6.2 | Editor guides | One page per editor: preset and import steps | S | 6 | Done ([docs/guides](docs/guides/README.md)) |
 
 ## Roadmap
 
@@ -87,3 +87,4 @@ The product plan: goals, epics, stories and the sprint roadmap. [SPRINTS.md](SPR
 2. Run `scripts/device-smoke.sh` with an iPhone and an iPad plugged in.
 3. Create `drakeg/homebrew-tap` and add the release secrets listed in SPRINTS.md (Sprint 3, batch 1).
 4. Approve the first release tag.
+5. Submit to Flathub: its rules don't allow AI tools to write the manifest or the PR ([docs/flathub.md](docs/flathub.md)).
