@@ -301,6 +301,15 @@ pub fn install_menu() {
         add_item(&file, "Add Files…", act, "o", CMD, t, A::AddFiles as isize);
         add_item(
             &file,
+            "Import from iPhone…",
+            act,
+            "i",
+            CMD,
+            t,
+            A::Browse as isize,
+        );
+        add_item(
+            &file,
             "Add Selected from Photos",
             act,
             "i",

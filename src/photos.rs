@@ -55,7 +55,7 @@ pub fn remove_stale_exports() {
     remove_older_than(&exports_dir(), Duration::from_secs(24 * 3600));
 }
 
-fn remove_older_than(dir: &Path, age: Duration) {
+pub(crate) fn remove_older_than(dir: &Path, age: Duration) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         // file_type() doesn't follow links, so only real folders made here are removed
         let old = e.file_type().is_ok_and(|t| t.is_dir())

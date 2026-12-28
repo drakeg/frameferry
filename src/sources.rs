@@ -97,6 +97,22 @@ pub fn sniff(b: &[u8]) -> Option<MediaKind> {
     None
 }
 
+/// Apps opened from Finder don't get the shell's PATH, so Homebrew's and MacPorts' tools would be
+/// missing. Call once at startup, before other threads exist.
+pub fn add_tool_folders() {
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&old).collect();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+        let d = PathBuf::from(d);
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    if let Ok(new) = std::env::join_paths(dirs) {
+        std::env::set_var("PATH", new);
+    }
+}
+
 pub fn which(tool: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|d| d.join(tool).is_file()))
@@ -286,7 +302,7 @@ pub fn copy_dcim(mount: &Path, staging: &Path) -> Result<(usize, usize)> {
     Ok((copied, skipped))
 }
 
-fn unmount(mnt: &Path) {
+pub(crate) fn unmount(mnt: &Path) {
     let status = if cfg!(target_os = "linux") && which("fusermount") {
         Command::new("fusermount").arg("-u").arg(mnt).status()
     } else {

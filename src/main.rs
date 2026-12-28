@@ -1,8 +1,9 @@
 //! FrameFerry: pull photos/videos from iPhone, iPad or Apple Photos and convert them for video editors.
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use frameferry::convert::{self, Event, Layout, Options, SlowMo};
+use frameferry::edit::{Join, Template, Trim};
 use frameferry::encoder::{self, Encoder};
 use frameferry::{presets, sources};
 use std::collections::HashMap;
@@ -102,6 +103,16 @@ struct Common {
     /// Check every plain copy against its original with SHA-256, including copies from earlier runs
     #[arg(long)]
     verify: bool,
+    /// Output names without extension, e.g. "{date}_{name}" or "Florida {n}".
+    /// Fills in {name}, {date}, {time}, {n} (counter, {n:4} for four digits) and {preset}
+    #[arg(long, value_name = "TEMPLATE", value_parser = |s: &str| Template::parse(s).map_err(|e| e.to_string()))]
+    name: Option<Template>,
+    /// Keep only part of a video, e.g. IMG_0001.MOV=0:05-1:20 (either end can be left out; repeatable)
+    #[arg(long, value_name = "FILE=START-END")]
+    trim: Vec<String>,
+    /// Join videos into one file, e.g. "Day 1=IMG_0001.MOV,IMG_0002.MOV" (repeatable)
+    #[arg(long, value_name = "NAME=FILE,FILE,...")]
+    join: Vec<String>,
     /// Write a JSON report of every file to PATH (`-` for stdout)
     #[arg(long, value_name = "PATH")]
     json: Option<PathBuf>,
@@ -232,6 +243,75 @@ fn bar(done: usize, total: usize, width: usize) -> String {
     format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
 }
 
+/// The one file in `files` that `name` means: a file name, or a path relative to `root`.
+fn find_file(name: &str, files: &[PathBuf], root: &Path) -> Result<PathBuf> {
+    let name = name.trim();
+    let mut hits = files.iter().filter(|f| {
+        f.strip_prefix(root).is_ok_and(|r| r == Path::new(name))
+            || f.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+    });
+    let Some(hit) = hits.next() else {
+        bail!("{name:?} is not in {}", root.display());
+    };
+    if hits.next().is_some() {
+        // the exact path wins over the same name in another folder
+        let exact = root.join(name);
+        if files.contains(&exact) {
+            return Ok(exact);
+        }
+        bail!("there are several files called {name:?}; give the folder too, like 100APPLE/{name}");
+    }
+    Ok(hit.clone())
+}
+
+/// `--trim` and `--join`, checked against the files that are there.
+fn edits(
+    c: &Common,
+    files: &[PathBuf],
+    root: &Path,
+) -> Result<(HashMap<PathBuf, Trim>, Vec<Join>)> {
+    let is_video = |p: &Path| sources::media_kind(p) == Some(sources::MediaKind::Video);
+    let mut trims = HashMap::new();
+    for t in &c.trim {
+        let (file, range) = t
+            .rsplit_once('=')
+            .with_context(|| format!("--trim {t:?} should look like FILE=START-END"))?;
+        let path = find_file(file, files, root)?;
+        if !is_video(&path) {
+            bail!("only videos can be trimmed: {file}");
+        }
+        trims.insert(path, Trim::parse(range)?);
+    }
+    let mut joins: Vec<Join> = vec![];
+    for j in &c.join {
+        let (name, list) = j
+            .split_once('=')
+            .filter(|(n, _)| !n.trim().is_empty())
+            .with_context(|| format!("--join {j:?} should look like NAME=FILE,FILE"))?;
+        let clips = list
+            .split(',')
+            .map(|f| find_file(f, files, root))
+            .collect::<Result<Vec<_>>>()?;
+        if clips.len() < 2 {
+            bail!("--join {name:?} needs at least two videos");
+        }
+        for (i, clip) in clips.iter().enumerate() {
+            if !is_video(clip) {
+                bail!("only videos can be joined: {}", clip.display());
+            }
+            if clips[..i].contains(clip) || joins.iter().any(|j| j.clips.contains(clip)) {
+                bail!("{} can only be joined once", clip.display());
+            }
+        }
+        joins.push(Join {
+            name: name.trim().into(),
+            clips,
+        });
+    }
+    Ok((trims, joins))
+}
+
 fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     let files = convert::without_outputs(sources::scan_folder(root), &c.out);
     let files = sources::filter_live_photos(files, &c.live_photos);
@@ -239,7 +319,11 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
         println!("no photos or videos found in {}", root.display());
         return Ok(ExitCode::from(1));
     }
+    let (trims, joins) = edits(c, &files, root)?;
     let opts = Options {
+        trims,
+        joins,
+        names: c.name.clone(),
         layout: c.layout,
         keep_hdr: c.keep_hdr,
         jobs: c.jobs,
@@ -266,7 +350,16 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     if opts.dry_run && !json_stdout {
         for f in &rep.files {
             if f.outcome == convert::Outcome::Planned {
-                println!("[{:?}] {} -> {}", f.kind, f.src.display(), f.dst.display());
+                let more = match f.parts.len() {
+                    0 => String::new(),
+                    n => format!(" + {} more", n - 1),
+                };
+                println!(
+                    "[{:?}] {}{more} -> {}",
+                    f.kind,
+                    f.src.display(),
+                    f.dst.display()
+                );
             }
         }
     }

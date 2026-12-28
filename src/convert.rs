@@ -1,6 +1,7 @@
 //! Plan and run conversions, with a manifest so repeat runs only do new files.
 
 use crate::disk::{free_space, Space};
+use crate::edit::{Join, Template, Trim, Values};
 use crate::encoder::Encoder;
 use crate::presets::{Frame, Preset};
 use crate::probe::{probe, Rate, VideoInfo};
@@ -8,7 +9,7 @@ use crate::sources::{ext_of, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -96,6 +97,12 @@ pub struct Options {
     pub encoder: Encoder,
     /// Compare SHA-256 checksums of plain copies with their originals, including earlier copies.
     pub verify: bool,
+    /// Parts of videos to keep, by source path.
+    pub trims: HashMap<PathBuf, Trim>,
+    /// Videos to write as one file each; their clips are not converted separately.
+    pub joins: Vec<Join>,
+    /// Output names; `None` keeps the original names.
+    pub names: Option<Template>,
     /// Set to stop: the running conversions are killed and nothing new starts.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -115,8 +122,15 @@ impl Options {
             proxies: false,
             encoder: Encoder::Software,
             verify: false,
+            trims: HashMap::new(),
+            joins: vec![],
+            names: None,
             cancel: None,
         }
+    }
+
+    fn trim(&self, src: &Path) -> Trim {
+        self.trims.get(src).copied().unwrap_or_default()
     }
 
     fn cancelled(&self) -> bool {
@@ -128,10 +142,24 @@ impl Options {
 
 #[derive(Debug, Clone)]
 pub struct Job {
+    /// For joined clips, the first one.
     pub src: PathBuf,
+    /// All clips of a joined video in order; empty otherwise.
+    pub parts: Vec<PathBuf>,
     pub dst: PathBuf,
     pub kind: Kind,
     pub key: String,
+}
+
+impl Job {
+    /// Every file this job reads.
+    pub fn sources(&self) -> &[PathBuf] {
+        if self.parts.is_empty() {
+            std::slice::from_ref(&self.src)
+        } else {
+            &self.parts
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +174,8 @@ pub enum Outcome {
 #[derive(Debug, Clone)]
 pub struct FileResult {
     pub src: PathBuf,
+    /// The clips of a joined video.
+    pub parts: Vec<PathBuf>,
     pub dst: PathBuf,
     pub kind: Kind,
     pub outcome: Outcome,
@@ -180,8 +210,12 @@ impl Report {
             .files
             .iter()
             .map(|f| {
+                let trim = opts.trims.get(&f.src).filter(|_| f.parts.is_empty());
+                let joined: Vec<_> = f.parts.iter().map(|p| p.to_string_lossy()).collect();
                 serde_json::json!({
                     "src": f.src.to_string_lossy(),
+                    "joined": joined,
+                    "trim": trim.map(|t| serde_json::json!({"start": t.start, "end": t.end})),
                     "dst": f.dst.to_string_lossy(),
                     "kind": format!("{:?}", f.kind).to_lowercase(),
                     "status": format!("{:?}", f.outcome).to_lowercase(),
@@ -324,26 +358,118 @@ pub fn without_outputs(files: Vec<PathBuf>, out_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Manifest identity of one clip with its trim. Untrimmed files keep the key of earlier versions.
+fn clip_key(src: &Path, opts: &Options) -> Result<String> {
+    let trim = opts.trim(src);
+    let print = fingerprint(src)?;
+    Ok(if trim.is_empty() {
+        print
+    } else {
+        format!("{print}#{}", trim.key())
+    })
+}
+
+/// Extension, kind of work, base name and manifest key for a joined video.
+fn plan_join(join: &Join, opts: &Options) -> Result<(String, Kind, String, String)> {
+    let p = opts.preset;
+    if p.copy_video {
+        bail!(
+            "the {} preset copies files unchanged, so it can't join clips; pick another preset",
+            p.name
+        );
+    }
+    let mut h = Sha256::new();
+    for clip in &join.clips {
+        if media_kind(clip) != Some(MediaKind::Video) {
+            bail!("only videos can be joined: {}", clip.display());
+        }
+        h.update(clip_key(clip, opts)?);
+        h.update("\n");
+    }
+    let id: String = h
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((
+        p.video_ext.into(),
+        Kind::Video,
+        crate::edit::clean_name(&join.name),
+        format!("{}:join:{id}", p.name),
+    ))
+}
+
 /// Decide every output path. Never picks a source file or a file FrameFerry didn't make from the
-/// same source: those get a `_1`, `_2`, ... name instead.
+/// same source: those get a `_1`, `_2`, ... name instead (or the next number of a `{n}` template).
 pub fn plan(files: &[PathBuf], root: &Path, opts: &Options) -> Result<Vec<Job>> {
     let manifest = load_manifest(&opts.out_dir);
     let sources: HashSet<PathBuf> = files.iter().filter_map(|f| f.canonicalize().ok()).collect();
+    let joined: HashMap<&PathBuf, (&Join, usize)> = opts
+        .joins
+        .iter()
+        .flat_map(|j| j.clips.iter().enumerate().map(move |(i, c)| (c, (j, i))))
+        .collect();
     // lower-cased: macOS file systems usually ignore case
     let mut taken: HashSet<String> = HashSet::new();
     let mut jobs = Vec::with_capacity(files.len());
+    let mut counter = 1;
     for src in files {
-        let (ext, kind) = target(src, opts.preset)?;
+        let join = joined.get(src);
+        if join.is_some_and(|(_, i)| *i > 0) {
+            continue; // part of the video planned at its first clip
+        }
+        let (ext, kind, stem, key) = match join {
+            Some((j, _)) => plan_join(j, opts)?,
+            None => {
+                let (ext, mut kind) = target(src, opts.preset)?;
+                if !opts.trim(src).is_empty() {
+                    if media_kind(src) != Some(MediaKind::Video) {
+                        bail!("only videos can be trimmed: {}", src.display());
+                    }
+                    kind = Kind::Video;
+                }
+                let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+                let key = format!("{}:{}", opts.preset.name, clip_key(src, opts)?);
+                (ext, kind, stem.into_owned(), key)
+            }
+        };
+        let parts = join.map(|(j, _)| j.clips.clone()).unwrap_or_default();
+        let counts = opts.names.as_ref().is_some_and(Template::has_counter);
+        if counts && !opts.force {
+            // keep the number a file got in an earlier run
+            let made = manifest.get(&key).and_then(Value::as_str);
+            if let Some(dst) = made.map(|p| opts.out_dir.join(p)).filter(|p| p.exists()) {
+                taken.insert(dst.to_string_lossy().to_lowercase());
+                jobs.push(Job {
+                    src: src.clone(),
+                    parts,
+                    dst,
+                    kind,
+                    key,
+                });
+                continue;
+            }
+        }
         let folder = dest_dir(src, root, opts)?;
-        let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-        let key = format!("{}:{}", opts.preset.name, fingerprint(src)?);
+        let modified: chrono::DateTime<chrono::Local> = std::fs::metadata(src)?.modified()?.into();
+        let values = Values {
+            name: &stem,
+            taken: modified.naive_local(),
+            preset: opts.preset.name,
+        };
         let here = src.canonicalize().ok();
         let mut n = 0;
         let dst = loop {
-            let dst = folder.join(if n == 0 {
-                format!("{stem}{ext}")
+            let name = match &opts.names {
+                Some(t) => t.render(&values, counter),
+                None => stem.clone(),
+            };
+            counter += 1;
+            let dst = folder.join(if n == 0 || counts {
+                format!("{name}{ext}")
             } else {
-                format!("{stem}_{n}{ext}")
+                format!("{name}_{n}{ext}")
             });
             n += 1;
             let low = dst.to_string_lossy().to_lowercase();
@@ -364,6 +490,7 @@ pub fn plan(files: &[PathBuf], root: &Path, opts: &Options) -> Result<Vec<Job>> 
         };
         jobs.push(Job {
             src: src.clone(),
+            parts,
             dst,
             kind,
             key,
@@ -387,6 +514,67 @@ pub fn output_rate(info: &VideoInfo, slomo: SlowMo, max_fps: Option<u32>) -> (Ra
     }
 }
 
+/// Probe a clip, with the length that is left after trimming it.
+fn probe_clip(src: &Path, opts: &Options) -> Result<VideoInfo> {
+    let mut info = probe(src)?;
+    info.duration = opts.trim(src).apply(info.duration)?;
+    Ok(info)
+}
+
+/// Input options that read only the wanted part, then the input itself.
+fn add_input(cmd: &mut Command, src: &Path, opts: &Options) {
+    let trim = opts.trim(src);
+    if trim.start > 0.0 {
+        cmd.args(["-ss", &format!("{:.3}", trim.start)]);
+    }
+    if let Some(end) = trim.end {
+        cmd.args(["-t", &format!("{:.3}", end - trim.start)]);
+    }
+    cmd.arg("-i").arg(src);
+}
+
+fn ffmpeg_tracked() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-nostats", "-progress", "pipe:1"]);
+    cmd
+}
+
+/// The encoder to use for this preset: 10-bit HDR can't go through the 8-bit hardware path.
+fn usable(encoder: Encoder, p: &Preset, hdr_out: bool) -> Encoder {
+    if uses_x264(p) && !hdr_out {
+        encoder
+    } else {
+        Encoder::Software
+    }
+}
+
+/// Everything after the inputs and filters: rate, codecs, colors, container and output file.
+fn add_output(
+    cmd: &mut Command,
+    tmp: &Path,
+    p: &Preset,
+    fps: Rate,
+    hw: Encoder,
+    hdr: bool,
+    audio: bool,
+) {
+    cmd.args(["-fps_mode", "cfr", "-r", &fps.to_string()])
+        .args(hw.video_args().unwrap_or(p.video_args));
+    if let Some(fmt) = p.pix_fmt.filter(|_| hw.filter().is_none()) {
+        cmd.args(["-pix_fmt", fmt]);
+    }
+    if hdr {
+        cmd.args(["-color_primaries", "bt2020", "-colorspace", "bt2020nc"]);
+    }
+    if audio {
+        cmd.args(p.audio_args);
+    }
+    cmd.args(["-map_metadata", "0"]).args(p.container_args);
+    cmd.args(["-f", if p.video_ext == ".mp4" { "mp4" } else { "mov" }])
+        .arg(tmp);
+}
+
 /// `encoder` must be a resolved one; it only applies to presets that use libx264.
 pub fn video_command(
     src: &Path,
@@ -396,12 +584,8 @@ pub fn video_command(
     encoder: Encoder,
 ) -> Command {
     let p = opts.preset;
-    // 10-bit HDR can't go through the 8-bit hardware path
-    let hw = if uses_x264(p) && !(info.hdr && opts.keep_hdr) {
-        encoder
-    } else {
-        Encoder::Software
-    };
+    let hdr = info.hdr && opts.keep_hdr;
+    let hw = usable(encoder, p, hdr);
     let (fps, stretch) = output_rate(info, opts.slomo, p.max_fps);
     let mut filters: Vec<String> = vec![];
     if info.hdr && !opts.keep_hdr {
@@ -414,31 +598,113 @@ pub fn video_command(
     if let Some(f) = hw.filter() {
         filters.push(f.into());
     }
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-nostats", "-progress", "pipe:1"])
-        .args(hw.input_args())
-        .arg("-i")
-        .arg(src);
+    let mut cmd = ffmpeg_tracked();
+    cmd.args(hw.input_args());
+    add_input(&mut cmd, src, opts);
     cmd.args(["-map", &format!("0:{}", info.index)]);
     if stretch.is_none() {
         cmd.args(["-map", "0:a:0?"]);
     }
     cmd.args(["-vf", &filters.join(",")]);
-    cmd.args(["-fps_mode", "cfr", "-r", &fps.to_string()])
-        .args(hw.video_args().unwrap_or(p.video_args));
-    if let Some(fmt) = p.pix_fmt.filter(|_| hw.filter().is_none()) {
-        cmd.args(["-pix_fmt", fmt]);
-    }
-    if info.hdr && opts.keep_hdr {
-        cmd.args(["-color_primaries", "bt2020", "-colorspace", "bt2020nc"]);
-    }
-    if stretch.is_none() {
-        cmd.args(p.audio_args);
-    }
-    cmd.args(["-map_metadata", "0"]).args(p.container_args);
-    cmd.args(["-f", if p.video_ext == ".mp4" { "mp4" } else { "mov" }])
+    add_output(&mut cmd, tmp, p, fps, hw, hdr, stretch.is_none());
+    cmd
+}
+
+/// Cut a clip without re-encoding (`original` preset): the picture and sound stay identical.
+fn cut_command(src: &Path, tmp: &Path, opts: &Options) -> Command {
+    let mut cmd = ffmpeg_tracked();
+    add_input(&mut cmd, src, opts);
+    cmd.args(["-map", "0:v", "-map", "0:a?", "-c", "copy"])
+        .args(["-map_metadata", "0", "-movflags", "use_metadata_tags"])
+        .args(["-strict", "unofficial"]) // keeps the Dolby Vision record
         .arg(tmp);
+    cmd
+}
+
+/// Highest frame rate of a joined video: one slo-mo clip shouldn't make the rest 240 fps.
+const JOIN_FPS: f64 = 60.0;
+
+/// One video out of several clips. The first clip sets the frame size; clips of another shape are
+/// shown whole over a blurred copy of themselves. Clips without sound get silence.
+pub fn join_command(
+    clips: &[(PathBuf, VideoInfo)],
+    tmp: &Path,
+    opts: &Options,
+    encoder: Encoder,
+) -> Command {
+    let p = opts.preset;
+    // a mix of HDR and SDR has to become SDR
+    let hdr = opts.keep_hdr && clips.iter().all(|(_, i)| i.hdr);
+    let hw = usable(encoder, p, hdr);
+    let rate = |i: &VideoInfo| output_rate(i, opts.slomo, p.max_fps);
+    let mut fps = Rate(24000, 1001);
+    for (_, i) in clips {
+        let r = rate(i).0;
+        let r = if r.as_f64() > JOIN_FPS {
+            Rate(60, 1)
+        } else {
+            r
+        };
+        if r.as_f64() > fps.as_f64() {
+            fps = r;
+        }
+    }
+    let first = clips.first().map_or((0, 0), |(_, i)| i.display_size());
+    let (w, h) = p.frame.size(first.0, first.1);
+    let (w, h) = ((w & !1).max(2), (h & !1).max(2));
+    let has_sound = |i: &VideoInfo| i.has_audio && rate(i).1.is_none();
+    let audio = clips.iter().any(|(_, i)| has_sound(i));
+
+    let mut cmd = ffmpeg_tracked();
+    cmd.args(hw.input_args());
+    let (mut graph, mut order) = (String::new(), String::new());
+    for (n, (src, info)) in clips.iter().enumerate() {
+        add_input(&mut cmd, src, opts);
+        let stretch = rate(info).1.unwrap_or(1.0);
+        let (cw, ch) = info.display_size();
+        // the same shape, give or take a rounded pixel
+        let same_shape =
+            (f64::from(cw) * f64::from(h) / (f64::from(ch) * f64::from(w)).max(1.0) - 1.0).abs()
+                < 0.01;
+        let fit = if same_shape {
+            format!("scale={w}:{h},setsar=1")
+        } else {
+            Frame::Fill(w, h).filter()
+        };
+        let tonemap = if info.hdr && !hdr {
+            format!("{},", tonemap_filter())
+        } else {
+            String::new()
+        };
+        let fmt = p.pix_fmt.unwrap_or("yuv420p");
+        graph += &format!(
+            "[{n}:{}]setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
+            info.index
+        );
+        order += &format!("[v{n}]");
+        if audio {
+            let sound = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
+            graph += &if has_sound(info) {
+                format!("[{n}:a:0]aresample=48000,{sound}[a{n}];")
+            } else {
+                let seconds = info.duration.unwrap_or(0.1) * stretch;
+                format!("anullsrc=r=48000:cl=stereo,atrim=duration={seconds:.3},{sound}[a{n}];")
+            };
+            order += &format!("[a{n}]");
+        }
+    }
+    let sound = if audio { "[a]" } else { "" };
+    let last = hw.filter().map_or("null", |f| f);
+    graph += &format!(
+        "{order}concat=n={}:v=1:a={}[j]{sound};[j]{last}[v]",
+        clips.len(),
+        u8::from(audio)
+    );
+    cmd.args(["-filter_complex", &graph, "-map", "[v]"]);
+    if audio {
+        cmd.args(["-map", "[a]"]);
+    }
+    add_output(&mut cmd, tmp, p, fps, hw, hdr, audio);
     cmd
 }
 
@@ -730,6 +996,71 @@ struct Made {
     sha256: Option<String>,
 }
 
+/// Convert, cut or join the clips of a video job into `tmp`.
+fn make_video(
+    job: &Job,
+    tmp: &Path,
+    opts: &Options,
+    encoder: Encoder,
+    on: OnPart,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let clips = job
+        .sources()
+        .iter()
+        .map(|src| {
+            let info = probe_clip(src, opts).with_context(|| {
+                src.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            Ok((src.clone(), info?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (src, info) = clips.first().context("nothing to convert")?;
+    if opts.preset.copy_video {
+        notes.push(
+            "cut without re-encoding: some editors show up to a few seconds before the chosen start"
+                .into(),
+        );
+        return run_tracked(
+            cut_command(src, tmp, opts),
+            opts,
+            Track::new(info.duration, on),
+        );
+    }
+    let keep = opts.keep_hdr && clips.iter().all(|(_, i)| i.hdr);
+    if let Some((_, dv)) = clips.iter().find(|(_, i)| i.dolby_vision) {
+        notes.push(dolby_vision_note(dv, keep));
+    }
+    if opts.keep_hdr && !keep && clips.iter().any(|(_, i)| i.hdr) {
+        notes.push("the clips mix HDR and SDR, so the joined video is SDR".into());
+    }
+    let seconds = clips.iter().try_fold(0.0, |sum, (_, i)| {
+        let stretch = output_rate(i, opts.slomo, opts.preset.max_fps).1;
+        i.duration.map(|d| sum + d * stretch.unwrap_or(1.0))
+    });
+    let command = |e: Encoder| {
+        if job.parts.is_empty() {
+            video_command(src, tmp, info, opts, e)
+        } else {
+            join_command(&clips, tmp, opts, e)
+        }
+    };
+    if encoder != Encoder::Software && uses_x264(opts.preset) {
+        match run_tracked(command(encoder), opts, Track::new(seconds, on)) {
+            Ok(()) => return Ok(()),
+            Err(e) if opts.cancelled() => return Err(e),
+            Err(e) => notes.push(format!(
+                "{} encoding failed ({e:#}); used software",
+                encoder.name()
+            )),
+        }
+    }
+    run_tracked(command(Encoder::Software), opts, Track::new(seconds, on))
+}
+
 fn run_job(
     job: &Job,
     opts: &Options,
@@ -772,30 +1103,7 @@ fn run_job(
                         .map_err(|f| anyhow::anyhow!("{e:#}; ffmpeg fallback: {f:#}"))?;
                 }
             }
-            Kind::Video => {
-                let info = probe(&job.src)?;
-                if info.dolby_vision {
-                    notes.push(dolby_vision_note(&info, opts.keep_hdr));
-                }
-                let (_, stretch) = output_rate(&info, opts.slomo, opts.preset.max_fps);
-                let seconds = info.duration.map(|d| d * stretch.unwrap_or(1.0));
-                let soft = video_command(&job.src, &tmp, &info, opts, Encoder::Software);
-                if encoder == Encoder::Software || !uses_x264(opts.preset) {
-                    run_tracked(soft, opts, Track::new(seconds, on))?;
-                } else {
-                    let hard = video_command(&job.src, &tmp, &info, opts, encoder);
-                    if let Err(e) = run_tracked(hard, opts, Track::new(seconds, on)) {
-                        if opts.cancelled() {
-                            return Err(e);
-                        }
-                        notes.push(format!(
-                            "{} encoding failed ({e:#}); used software",
-                            encoder.name()
-                        ));
-                        run_tracked(soft, opts, Track::new(seconds, on))?;
-                    }
-                }
-            }
+            Kind::Video => make_video(job, &tmp, opts, encoder, on, &mut notes)?,
         }
         if job.kind != Kind::Copy && opts.metadata && exiftool {
             notes.extend(copy_metadata(&job.src, &tmp, opts));
@@ -932,6 +1240,7 @@ fn split(
         if done && !proxy_missing && !verify {
             finished.push(FileResult {
                 src: job.src,
+                parts: job.parts,
                 dst: job.dst,
                 kind: job.kind,
                 outcome: Outcome::Skipped,
@@ -997,21 +1306,24 @@ pub fn check_space(jobs: &[Job], opts: &Options) -> Option<Space> {
     let free = free_space(&opts.out_dir)?;
     let (tasks, _) = split(jobs.to_vec(), opts, &load_manifest(&opts.out_dir));
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let encodes = |t: &Task| t.convert && t.job.kind == Kind::Video && !opts.preset.copy_video;
     let mut fixed = 0u64;
     let mut videos = vec![];
     let mut most = 0u64;
     for t in &tasks {
-        let src = size(&t.job.src);
+        let src: u64 = t.job.sources().iter().map(|p| size(p)).sum();
         let ext = ext_of(&t.job.dst);
         match t.job.kind {
             _ if !t.convert => {}
             Kind::Copy => fixed = fixed.saturating_add(src),
+            // a cut is never bigger than the clip
+            Kind::Video if opts.preset.copy_video => fixed = fixed.saturating_add(src),
             Kind::Image => {
                 fixed = fixed.saturating_add(src.saturating_mul(still_growth(&t.job.src, &ext)));
             }
             Kind::Video => {}
         }
-        if (t.convert && t.job.kind == Kind::Video) || t.proxy.is_some() {
+        if encodes(t) || t.proxy.is_some() {
             videos.push(t);
             // far more than real footage grows by
             let times = if uses_x264(opts.preset) { 20 } else { 200 };
@@ -1037,15 +1349,17 @@ pub fn check_space(jobs: &[Job], opts: &Options) -> Option<Space> {
                 if opts.cancelled() {
                     break;
                 }
-                let Ok(info) = probe(&t.job.src) else {
-                    continue; // reported when it fails to convert
-                };
                 let mut bytes = 0;
-                if t.convert && t.job.kind == Kind::Video {
-                    bytes += estimate_video(&info, opts);
-                }
-                if t.proxy.is_some() {
-                    bytes += estimate_proxy(&info);
+                for src in t.job.sources() {
+                    let Ok(info) = probe_clip(src, opts) else {
+                        continue; // reported when it fails to convert
+                    };
+                    if encodes(t) {
+                        bytes += estimate_video(&info, opts);
+                    }
+                    if t.proxy.is_some() {
+                        bytes += estimate_proxy(&info);
+                    }
                 }
                 let mut total = total.lock().unwrap();
                 *total = total.saturating_add(bytes);
@@ -1084,6 +1398,7 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
         for t in todo {
             report.files.push(FileResult {
                 src: t.job.src,
+                parts: t.job.parts,
                 dst: t.job.dst,
                 kind: t.job.kind,
                 outcome: Outcome::Planned,
@@ -1203,6 +1518,7 @@ pub fn run(jobs: Vec<Job>, opts: &Options, on_event: &(dyn Fn(Event) + Sync)) ->
                 let report = &mut guard.report;
                 let mut entry = FileResult {
                     src: job.src.clone(),
+                    parts: job.parts.clone(),
                     dst: job.dst.clone(),
                     kind: job.kind,
                     outcome: Outcome::Converted,

@@ -51,6 +51,19 @@ pub struct VideoInfo {
     pub aux_video: usize,
     /// Length in seconds.
     pub duration: Option<f64>,
+    /// Stored sideways: players turn it by a quarter, so width and height swap.
+    pub turned: bool,
+}
+
+impl VideoInfo {
+    /// Width and height as shown, after rotation.
+    pub fn display_size(&self) -> (u32, u32) {
+        if self.turned {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 impl Default for VideoInfo {
@@ -67,6 +80,7 @@ impl Default for VideoInfo {
             dv_profile: None,
             aux_video: 0,
             duration: None,
+            turned: false,
         }
     }
 }
@@ -121,6 +135,12 @@ pub fn parse(data: &Value) -> VideoInfo {
     info.duration = seconds(s).or_else(|| seconds(&data["format"]));
     info.width = s["width"].as_u64().unwrap_or(0) as u32;
     info.height = s["height"].as_u64().unwrap_or(0) as u32;
+    info.turned = s["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|d| d["rotation"].as_f64())
+        .is_some_and(|r| (r.abs() % 180.0 - 90.0).abs() < 45.0);
     let avg = parse_rate(s.get("avg_frame_rate"));
     let raw = parse_rate(s.get("r_frame_rate"));
     info.fps = standard_rate(avg.or(raw).unwrap_or(30.0));
@@ -191,6 +211,17 @@ mod tests {
             parse(&json!({"streams": [{"codec_type": "video"}]})).duration,
             None
         );
+    }
+
+    #[test]
+    fn rotation_swaps_the_shown_size() {
+        for (r, size) in [(-90, (1080, 1920)), (180, (1920, 1080)), (0, (1920, 1080))] {
+            let i = parse(
+                &json!({"streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                "side_data_list": [{"side_data_type": "Display Matrix", "rotation": r}]}]}),
+            );
+            assert_eq!(i.display_size(), size, "{r}");
+        }
     }
 
     #[test]

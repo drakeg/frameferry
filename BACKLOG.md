@@ -28,8 +28,11 @@ Story IDs (E1.1 …) refer to [PLAN.md](PLAN.md).
 | P1 | Thumbnails and per-file progress (E4.3) | Sprint 5 | Implemented |
 | P1 | Free disk space check (E3.3) | Sprint 5 | Implemented |
 | P2 | `--verify` for copies (E3.4) | Sprint 5 | Implemented |
-| P2 | Submit the Flatpak to Flathub (E5.4) | Sprint 6 | Backlog |
-| P2 | Device browser, trimming, name templates (E1.3, E2.7) | Sprint 6 | Backlog |
+| P2 | Submit the Flatpak to Flathub (E5.4) | Sprint 6 | App side ready; submission is the owner's ([docs/flathub.md](docs/flathub.md)) |
+| P2 | Device browser, trimming, joining, name templates (E1.3, E2.7) | Sprint 6 | Implemented; real iPhone run pending |
+| P2 | Editor guides (E6.2) | Sprint 6 | Implemented |
+| P2 | Landing page and demo video (E6.1) | Sprint 7 | Backlog |
+| P3 | Pick items on a phone from the CLI (`device --since`, `--new`) | Future | Backlog |
 | P2 | Accessibility, non-Apple cameras (E4.4, E1.4) | Sprint 7 | Backlog |
 
 Prioritization: P0 blocks a usable MVP; P1 improves reliability; P2 optional enhancements. A backlog entry is not evidence that the work is done.
