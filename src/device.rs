@@ -1,4 +1,5 @@
-//! Look at what is on a connected iPhone/iPad (or a mounted one, or a card) and copy chosen items.
+//! Look at what is on a connected phone or camera (or a mounted one, or a memory card) and copy
+//! chosen items.
 //! The device is only ever read.
 
 use crate::disk::{free_space, human};
@@ -36,16 +37,26 @@ impl DeviceItem {
 
     /// `100APPLE`: the part below DCIM, safe to use as a relative path.
     fn local_folder(&self) -> PathBuf {
-        let parts: Vec<&str> = self
-            .folder
-            .split('/')
-            .filter(|p| !matches!(*p, "" | "." | ".."))
-            .collect();
-        let after = parts
-            .iter()
-            .rposition(|p| *p == "DCIM")
-            .map_or(0, |i| i + 1);
-        parts[after..].iter().collect()
+        sources::below_dcim(Path::new(&self.folder))
+    }
+
+    /// Identifies the item in the staging folder's index.
+    fn id(&self) -> String {
+        format!(
+            "{}/{}:{}",
+            self.folder,
+            self.name,
+            self.bytes.map_or_else(String::new, |b| b.to_string())
+        )
+    }
+
+    /// Whether `file` can be a copy of this item, going by its size.
+    fn is_copy(&self, file: &Path) -> bool {
+        let Ok(m) = std::fs::metadata(file) else {
+            return false;
+        };
+        self.bytes
+            .is_none_or(|b| b.div_ceil(1024) == m.len().div_ceil(1024))
     }
 }
 
@@ -107,13 +118,150 @@ pub struct Fetched {
 /// Items handed to one gphoto2 call; each call has to connect to the phone again.
 const BATCH: usize = 16;
 
+/// Something `Device` can open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    /// gphoto2's port, for a phone or camera connected by USB.
+    pub port: Option<String>,
+    /// The folder of a memory card or mounted phone.
+    pub path: Option<PathBuf>,
+}
+
+impl Found {
+    fn matches(&self, wanted: &str) -> bool {
+        self.name.to_lowercase().contains(&wanted.to_lowercase())
+            || self.port.as_deref() == Some(wanted)
+            || self.path.as_deref() == Some(Path::new(wanted))
+    }
+}
+
+/// Phones and cameras that gphoto2 sees.
+pub fn connected() -> Vec<Found> {
+    sources::detect_devices()
+        .iter()
+        .map(|l| split_detected(l))
+        // gphoto2 lists memory cards too; `cards` knows them better
+        .filter(|(_, port)| !port.as_ref().is_some_and(|p| p.starts_with("disk:")))
+        .map(|(name, port)| Found {
+            name,
+            port,
+            path: None,
+        })
+        .collect()
+}
+
+/// Memory cards and mounted phones: disks with a camera folder on them.
+pub fn cards() -> Vec<Found> {
+    let mut parents: Vec<PathBuf> = vec![];
+    if cfg!(target_os = "macos") {
+        parents.push("/Volumes".into());
+    } else {
+        if let Some(user) = std::env::var_os("USER") {
+            parents.push(Path::new("/media").join(&user));
+            parents.push(Path::new("/run/media").join(&user));
+        }
+        parents.push("/media".into());
+        parents.push("/mnt".into());
+        // where GNOME mounts Android phones
+        if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR") {
+            parents.push(Path::new(&run).join("gvfs"));
+        }
+    }
+    cards_in(&parents)
+}
+
+fn cards_in(parents: &[PathBuf]) -> Vec<Found> {
+    let mut found: Vec<Found> = parents
+        .iter()
+        .flat_map(|p| std::fs::read_dir(p).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| !parents.contains(p) && !sources::camera_folders(p).is_empty())
+        .map(|p| Found {
+            name: folder_name(&p),
+            port: None,
+            path: Some(p),
+        })
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// A folder's name; GNOME's `mtp:host=Google_Pixel_7_1234` becomes `Google Pixel 7 1234`.
+fn folder_name(path: &Path) -> String {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return path.display().to_string();
+    };
+    match name.split_once(":host=") {
+        Some((_, host)) => host.replace("%20", " ").replace('_', " "),
+        None => name.into(),
+    }
+}
+
+/// What came out of `Device::pull`.
+#[derive(Debug, Default)]
+pub struct Pulled {
+    pub copied: usize,
+    /// Copied by an earlier run.
+    pub staged: usize,
+    pub failed: Vec<String>,
+}
+
+/// Items still to be copied to a staging folder, and how many are there already.
+pub struct Plan {
+    pub todo: Vec<DeviceItem>,
+    pub staged: usize,
+}
+
+impl Plan {
+    pub fn bytes(&self) -> u64 {
+        self.todo.iter().filter_map(|i| i.bytes).sum()
+    }
+}
+
+/// Which staged file belongs to which item. The size alone doesn't tell: an iPhone that converts
+/// to JPEG while copying announces the size of the HEIC.
+const STAGED: &str = ".staged.json";
+
+type Index = serde_json::Map<String, serde_json::Value>;
+
+fn load_index(staging: &Path) -> Index {
+    std::fs::read(staging.join(STAGED))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub const NOTHING_FOUND: &str =
+    "No phone, camera or memory card found. Connect it by USB and unlock it. \
+     iPhone or iPad: tap Trust. Android: choose File transfer or PTP in the USB notification.";
+
 impl Device {
-    /// The connected iPhone/iPad.
+    /// The connected phone or camera; without one, `Via::Auto` takes the first memory card.
     pub fn open(via: Via, cancel: &AtomicBool) -> Result<Self> {
-        if sources::resolve_via(via) == Via::Ifuse {
+        Self::open_named(via, None, cancel)
+    }
+
+    /// Like `open`, for the device or card called `wanted` (part of the name, port or folder).
+    pub fn open_named(via: Via, wanted: Option<&str>, cancel: &AtomicBool) -> Result<Self> {
+        if wanted.is_none() && sources::resolve_via(via) == Via::Ifuse {
             match Self::mount(cancel) {
                 Err(_) if via == Via::Auto && which("gphoto2") => {}
                 r => return r,
+            }
+        }
+        let fits = |f: &&Found| wanted.is_none_or(|w| f.matches(w));
+        let usb = connected();
+        if let Some(f) = usb.iter().find(fits) {
+            return Ok(Self {
+                name: f.name.clone(),
+                access: Access::Ptp(f.port.clone().filter(|_| usb.len() > 1)),
+            });
+        }
+        if via == Via::Auto {
+            let cards = cards();
+            if let Some(p) = cards.iter().find(fits).and_then(|f| f.path.as_deref()) {
+                return Self::open_folder(p);
             }
         }
         if !which("gphoto2") {
@@ -122,19 +270,89 @@ impl Device {
             } else {
                 "sudo apt install gphoto2"
             };
-            bail!("Reading an iPhone or iPad needs gphoto2. Install it with: {how}");
+            bail!("Reading a phone or camera over USB needs gphoto2. Install it with: {how}");
         }
-        let found = sources::detect_devices();
-        // cards and disks are listed as well
-        let usb: Vec<&String> = found.iter().filter(|l| l.contains("usb:")).collect();
-        let Some(line) = usb.first().copied().or(found.first()) else {
-            bail!("No iPhone or iPad found. Connect it by USB, unlock it and tap Trust.");
-        };
-        let (name, port) = split_detected(line);
-        Ok(Self {
-            name,
-            access: Access::Ptp(port.filter(|_| found.len() > 1)),
+        match wanted {
+            Some(w) => {
+                bail!("No connected device is called {w:?}. `frameferry devices` lists them.")
+            }
+            None => bail!(NOTHING_FOUND),
+        }
+    }
+
+    /// The opened folder; `None` for a USB connection or a phone mounted here.
+    pub fn folder(&self) -> Option<&Path> {
+        match &self.access {
+            Access::Folder(root, false) => Some(root),
+            _ => None,
+        }
+    }
+
+    /// What `pull` would copy. Items from before `since` (a Unix time) are left out.
+    pub fn plan(&self, staging: &Path, since: Option<i64>, cancel: &AtomicBool) -> Result<Plan> {
+        let mut items = self.list(cancel)?;
+        items.retain(|i| !matches!((i.taken, since), (Some(t), Some(s)) if t < s));
+        // a fixed order, so items with the same name are matched the same way every time
+        items.sort_by(|a, b| (&a.folder, &a.name).cmp(&(&b.folder, &b.name)));
+        let all = items.len();
+        let index = load_index(staging);
+        let mut claimed = HashSet::new();
+        items.retain(|item| {
+            let known = index.get(&item.id()).and_then(|v| v.as_str());
+            if let Some(p) = known.map(|p| staging.join(p)).filter(|p| p.exists()) {
+                claimed.insert(p);
+                return false;
+            }
+            let dir = staging.join(item.local_folder());
+            // versions before 0.6 put everything into one folder
+            let old = staging.join(&item.name);
+            let there = numbered(&dir, &item.name)
+                .take_while(|p| p.exists())
+                .chain(std::iter::once(old))
+                .find(|p| !claimed.contains(p) && item.is_copy(p));
+            match there {
+                Some(p) => !claimed.insert(p),
+                None => true,
+            }
+        });
+        Ok(Plan {
+            staged: all - items.len(),
+            todo: items,
         })
+    }
+
+    /// Copy everything that isn't in `staging` yet. `on` gets the bytes copied so far.
+    pub fn pull(
+        &self,
+        plan: &Plan,
+        staging: &Path,
+        cancel: &AtomicBool,
+        on: &mut dyn FnMut(u64),
+    ) -> Result<Pulled> {
+        std::fs::create_dir_all(staging)?;
+        let mut r = Pulled {
+            staged: plan.staged,
+            ..Default::default()
+        };
+        if plan.todo.is_empty() {
+            return Ok(r);
+        }
+        let got = self.fetch(&plan.todo, staging, cancel, on)?;
+        let mut index = load_index(staging);
+        for (n, path) in &got.files {
+            let rel = path.strip_prefix(staging).unwrap_or(path);
+            index.insert(plan.todo[*n].id(), rel.to_string_lossy().into());
+        }
+        let tmp = staging.join(format!("{STAGED}.tmp"));
+        std::fs::write(&tmp, serde_json::to_vec(&index)?)?;
+        std::fs::rename(tmp, staging.join(STAGED))?;
+        r.copied = got.files.len();
+        r.failed = got
+            .failed
+            .into_iter()
+            .map(|(n, e)| format!("{} could not be copied: {e}", plan.todo[n].name))
+            .collect();
+        Ok(r)
     }
 
     fn mount(cancel: &AtomicBool) -> Result<Self> {
@@ -161,10 +379,7 @@ impl Device {
             bail!("{} is not a folder", root.display());
         }
         Ok(Self {
-            name: root.file_name().map_or_else(
-                || root.display().to_string(),
-                |n| n.to_string_lossy().into(),
-            ),
+            name: folder_name(root),
             access: Access::Folder(root.into(), false),
         })
     }
@@ -245,14 +460,9 @@ impl Device {
             let dir = dest.join(item.local_folder());
             std::fs::create_dir_all(&dir)?;
             // two storages can both have a 100APPLE/IMG_0001.JPG
-            let (stem, ext) = item.name.rsplit_once('.').unwrap_or((&item.name, ""));
-            let mut path = dir.join(&item.name);
-            let mut n = 1;
-            while !taken.insert(path.to_string_lossy().to_lowercase()) || path.exists() {
-                path = dir.join(format!("{stem}_{n}.{ext}"));
-                n += 1;
-            }
-            Ok(path)
+            let free = numbered(&dir, &item.name)
+                .find(|p| taken.insert(p.to_string_lossy().to_lowercase()) && !p.exists());
+            free.context("no free name")
         };
         match &self.access {
             Access::Folder(root, _) => {
@@ -319,6 +529,13 @@ impl Device {
         got.files.sort();
         Ok(got)
     }
+}
+
+/// `a.jpg`, `a_1.jpg`, `a_2.jpg`, ... in `dir`.
+fn numbered<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let more = (1..).map(move |n: u32| dir.join(format!("{stem}_{n}.{ext}")));
+    std::iter::once(dir.join(name)).chain(more)
 }
 
 fn unique() -> String {
@@ -545,7 +762,12 @@ fn explain(stderr: &str) -> String {
 fn split_detected(line: &str) -> (String, Option<String>) {
     match line.trim().rsplit_once(char::is_whitespace) {
         Some((name, port)) if port.contains(':') => {
-            let name = name.trim().trim_end_matches("(PTP mode)").trim();
+            // "Google Inc Pixel 7 (MTP+ADB)", "Apple iPhone (PTP mode)"
+            let name = name.trim();
+            let plain = name
+                .rsplit_once(" (")
+                .filter(|(_, mode)| mode.starts_with("MTP") || mode.starts_with("PTP"));
+            let name = plain.map_or(name, |(n, _)| n.trim());
             (name.into(), Some(port.into()))
         }
         _ => (line.trim().into(), None),
@@ -563,6 +785,11 @@ fn parse_listing(out: &str) -> Vec<DeviceItem> {
                 .trim_end_matches('.')
                 .trim_end_matches('\'')
                 .into();
+        } else if folder
+            .split('/')
+            .any(|f| f == "Android" || f.starts_with('.'))
+        {
+            // app data and preview caches of Android phones
         } else if let Some(mut item) = line.strip_prefix('#').and_then(parse_entry) {
             item.folder.clone_from(&folder);
             items.push(item);
@@ -608,10 +835,8 @@ fn parse_entry(line: &str) -> Option<DeviceItem> {
 }
 
 fn list_folder(root: &Path, cancel: &AtomicBool) -> Result<Vec<DeviceItem>> {
-    let dcim = root.join("DCIM");
-    let start = if dcim.is_dir() { &dcim } else { root };
     let mut items = vec![];
-    for path in sources::scan_folder(start) {
+    for path in sources::scan_card(root) {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
@@ -632,11 +857,7 @@ fn list_folder(root: &Path, cancel: &AtomicBool) -> Result<Vec<DeviceItem>> {
             name: name.into(),
             kind,
             bytes: Some(meta.len()),
-            taken: meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64),
+            taken: sources::unix_time(&meta),
         });
     }
     Ok(items)
@@ -754,6 +975,10 @@ There is 1 file in folder '/store_00010001/DCIM/202612_a'.
 #4     My clip rd 2.MOV            rd 12000 KB video/quicktime 1700000500
 #5     IMG_9.JPG
 #6     ../../evil.jpg              rd    1 KB image/jpeg 5
+There is 1 file in folder '/store_00010001/Android/media/com.app'.
+#7     cover.jpg                   rd    1 KB image/jpeg 5
+There is 1 file in folder '/store_00010001/DCIM/.thumbnails'.
+#8     123.jpg                     rd    1 KB image/jpeg 5
 ";
 
     #[test]
@@ -793,8 +1018,76 @@ There is 1 file in folder '/store_00010001/DCIM/202612_a'.
             split_detected("Apple iPhone (PTP mode)        usb:001,005"),
             ("Apple iPhone".into(), Some("usb:001,005".into()))
         );
+        assert_eq!(
+            split_detected("Google Inc Pixel 7/7 Pro (MTP+ADB)     usb:020,004").0,
+            "Google Inc Pixel 7/7 Pro"
+        );
+        assert_eq!(
+            split_detected("Canon EOS R6 (tethered)     usb:020,004").0,
+            "Canon EOS R6 (tethered)"
+        );
         let e = explain("\n*** Error ***\nCould not claim\n*** Error (-53: 'Could not claim the USB device') ***\n");
         assert!(e.contains("Another app") && e.contains("-53"), "{e}");
+    }
+
+    #[test]
+    fn cards_are_found() {
+        let d = tempfile::tempdir().unwrap();
+        let (media, user) = (d.path().join("media"), d.path().join("media/greg"));
+        for dir in [
+            "greg/EOS_DIGITAL/DCIM/100CANON",
+            "greg/BACKUP/Documents",
+            "mtp:host=Google_Pixel_7/Internal storage/DCIM",
+            "mtp:host=Google_Pixel_7/Internal storage/Android",
+        ] {
+            std::fs::create_dir_all(media.join(dir)).unwrap();
+        }
+        let found = cards_in(&[media, user.clone()]);
+        let names: Vec<&str> = found.iter().map(|f| &*f.name).collect();
+        assert_eq!(names, ["EOS_DIGITAL", "Google Pixel 7"]);
+        assert!(found[0].matches("eos") && !found[0].matches("pixel"));
+        assert!(found[0].matches(user.join("EOS_DIGITAL").to_str().unwrap()));
+    }
+
+    #[test]
+    fn pull_is_incremental() {
+        let d = tempfile::tempdir().unwrap();
+        let (card, staging) = (d.path().join("card"), d.path().join("staging"));
+        for (f, body) in [
+            ("DCIM/100CANON/IMG_1.CR3", "a"),
+            ("PRIVATE/AVCHD/BDMV/STREAM/00001.MTS", "b"),
+        ] {
+            let p = card.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let go = AtomicBool::new(false);
+        let dev = Device::open_folder(&card).unwrap();
+        let run = || {
+            let plan = dev.plan(&staging, None, &go).unwrap();
+            let r = dev.pull(&plan, &staging, &go, &mut |_| {}).unwrap();
+            assert!(r.failed.is_empty(), "{r:?}");
+            (r.copied, r.staged)
+        };
+        assert_eq!(run(), (2, 0));
+        let first = staging.join("100CANON/IMG_1.CR3");
+        assert!(first.exists());
+        assert_eq!(run(), (0, 2));
+        // another size than announced, as with an iPhone's JPEG conversion: not copied again
+        std::fs::write(&first, "a".repeat(9000)).unwrap();
+        assert_eq!(run(), (0, 2));
+        // the camera's counter started again: same name, other picture
+        std::fs::write(card.join("DCIM/100CANON/IMG_1.CR3"), "x".repeat(5000)).unwrap();
+        assert_eq!(run(), (1, 1));
+        assert!(staging.join("100CANON/IMG_1_1.CR3").exists());
+        assert_eq!(run(), (0, 2));
+        assert_eq!(dev.plan(&staging, Some(i64::MAX), &go).unwrap().staged, 0);
+        // copies made by versions before 0.6
+        let old = d.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("00001.MTS"), "b").unwrap();
+        let plan = dev.plan(&old, None, &go).unwrap();
+        assert_eq!((plan.staged, plan.todo.len()), (1, 1));
     }
 
     #[test]

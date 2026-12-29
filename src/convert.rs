@@ -5,7 +5,7 @@ use crate::edit::{Join, Template, Trim, Values};
 use crate::encoder::Encoder;
 use crate::presets::{Frame, Preset};
 use crate::probe::{probe, Rate, VideoInfo};
-use crate::sources::{ext_of, media_kind, which, MediaKind};
+use crate::sources::{ext_of, is_heic, is_raw, is_stream, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -18,8 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// RAW and animations go through untouched.
-const COPY_IMAGE_EXTS: &[&str] = &["dng", "gif"];
 const TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
                        tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
 /// Fallback for ffmpeg builds without zscale (e.g. Homebrew ffmpeg 8+): swscale's own color management.
@@ -187,6 +185,10 @@ pub struct FileResult {
     pub seconds: f64,
 }
 
+/// Version of every JSON document FrameFerry prints. Goes up only when a field is removed, renamed
+/// or changes its meaning (docs/cli.md); new fields don't change it.
+pub const JSON_SCHEMA: u32 = 1;
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub done: Vec<PathBuf>,
@@ -229,6 +231,7 @@ impl Report {
             })
             .collect();
         serde_json::json!({
+            "schema": JSON_SCHEMA,
             "frameferry": env!("CARGO_PKG_VERSION"),
             "preset": opts.preset.name,
             "out": opts.out_dir.to_string_lossy(),
@@ -290,7 +293,8 @@ pub fn target(src: &Path, preset: &Preset) -> Result<(String, Kind)> {
     }
     match preset.image_ext {
         None => Ok((original, Kind::Copy)),
-        Some(_) if COPY_IMAGE_EXTS.contains(&ext.as_str()) => Ok((original, Kind::Copy)),
+        // RAW and animations go through untouched
+        Some(_) if is_raw(src) || ext == "gif" => Ok((original, Kind::Copy)),
         Some(t) => {
             let same = match t {
                 ".jpg" => matches!(ext.as_str(), "jpg" | "jpeg"),
@@ -533,6 +537,32 @@ fn add_input(cmd: &mut Command, src: &Path, opts: &Options) {
     cmd.arg("-i").arg(src);
 }
 
+/// Filters that trim after decoding, for files that can't be trimmed exactly while reading:
+/// one for the picture, one for the sound.
+fn late_trim(src: &Path, opts: &Options) -> Option<[String; 2]> {
+    let trim = opts.trim(src);
+    if trim.is_empty() || !is_stream(src) {
+        return None;
+    }
+    let end = trim
+        .end
+        .map_or_else(String::new, |e| format!(":end={e:.3}"));
+    let range = format!("start={:.3}{end}", trim.start);
+    Some([
+        format!("trim={range},setpts=PTS-STARTPTS"),
+        format!("atrim={range},asetpts=PTS-STARTPTS"),
+    ])
+}
+
+/// Like `add_input`, for files that are decoded: leaves the trimming to `late_trim` if needed.
+fn add_decoded(cmd: &mut Command, src: &Path, opts: &Options) {
+    if late_trim(src, opts).is_some() {
+        cmd.arg("-i").arg(src);
+    } else {
+        add_input(cmd, src, opts);
+    }
+}
+
 fn ffmpeg_tracked() -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
@@ -587,7 +617,11 @@ pub fn video_command(
     let hdr = info.hdr && opts.keep_hdr;
     let hw = usable(encoder, p, hdr);
     let (fps, stretch) = output_rate(info, opts.slomo, p.max_fps);
-    let mut filters: Vec<String> = vec![];
+    let mut filters = info.cleanup();
+    let late = late_trim(src, opts);
+    if let Some([picture, _]) = &late {
+        filters.insert(0, picture.clone());
+    }
     if info.hdr && !opts.keep_hdr {
         filters.push(tonemap_filter().into());
     }
@@ -600,10 +634,13 @@ pub fn video_command(
     }
     let mut cmd = ffmpeg_tracked();
     cmd.args(hw.input_args());
-    add_input(&mut cmd, src, opts);
+    add_decoded(&mut cmd, src, opts);
     cmd.args(["-map", &format!("0:{}", info.index)]);
     if stretch.is_none() {
         cmd.args(["-map", "0:a:0?"]);
+        if let Some([_, sound]) = late.filter(|_| info.has_audio) {
+            cmd.args(["-af", &sound]);
+        }
     }
     cmd.args(["-vf", &filters.join(",")]);
     add_output(&mut cmd, tmp, p, fps, hw, hdr, stretch.is_none());
@@ -615,9 +652,12 @@ fn cut_command(src: &Path, tmp: &Path, opts: &Options) -> Command {
     let mut cmd = ffmpeg_tracked();
     add_input(&mut cmd, src, opts);
     cmd.args(["-map", "0:v", "-map", "0:a?", "-c", "copy"])
-        .args(["-map_metadata", "0", "-movflags", "use_metadata_tags"])
-        .args(["-strict", "unofficial"]) // keeps the Dolby Vision record
-        .arg(tmp);
+        .args(["-map_metadata", "0", "-strict", "unofficial"]); // keeps the Dolby Vision record
+                                                                // only these containers know the option; ffmpeg refuses it for camcorder and WebM files
+    if matches!(ext_of(tmp).as_str(), "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
+        cmd.args(["-movflags", "use_metadata_tags"]);
+    }
+    cmd.arg(tmp);
     cmd
 }
 
@@ -659,7 +699,9 @@ pub fn join_command(
     cmd.args(hw.input_args());
     let (mut graph, mut order) = (String::new(), String::new());
     for (n, (src, info)) in clips.iter().enumerate() {
-        add_input(&mut cmd, src, opts);
+        add_decoded(&mut cmd, src, opts);
+        let late = late_trim(src, opts).map(|f| f.map(|f| f + ","));
+        let [cut, cut_sound] = late.unwrap_or_default();
         let stretch = rate(info).1.unwrap_or(1.0);
         let (cw, ch) = info.display_size();
         // the same shape, give or take a rounded pixel
@@ -677,15 +719,16 @@ pub fn join_command(
             String::new()
         };
         let fmt = p.pix_fmt.unwrap_or("yuv420p");
+        let clean: String = info.cleanup().iter().map(|f| format!("{f},")).collect();
         graph += &format!(
-            "[{n}:{}]setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
+            "[{n}:{}]{cut}{clean}setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
             info.index
         );
         order += &format!("[v{n}]");
         if audio {
             let sound = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
             graph += &if has_sound(info) {
-                format!("[{n}:a:0]aresample=48000,{sound}[a{n}];")
+                format!("[{n}:a:0]{cut_sound}aresample=48000,{sound}[a{n}];")
             } else {
                 let seconds = info.duration.unwrap_or(0.1) * stretch;
                 format!("anullsrc=r=48000:cl=stereo,atrim=duration={seconds:.3},{sound}[a{n}];")
@@ -727,7 +770,7 @@ pub fn proxy_path(master: &Path) -> PathBuf {
 
 /// Small H.264 file with the same timing as `master`, with frequent keyframes for smooth scrubbing.
 pub fn proxy_command(master: &Path, tmp: &Path, info: &VideoInfo) -> Command {
-    let mut filters = vec![];
+    let mut filters = info.cleanup();
     if info.hdr {
         filters.push(tonemap_filter().to_string());
     }
@@ -768,7 +811,7 @@ pub fn dolby_vision_note(info: &VideoInfo, keep_hdr: bool) -> String {
 
 /// Pick the best still converter: `sips` on macOS, `heif-convert` for HEIC on Linux, else ffmpeg.
 pub fn image_command(src: &Path, tmp: &Path, target_ext: &str) -> Command {
-    let heic = matches!(ext_of(src).as_str(), "heic" | "heif");
+    let heic = is_heic(src);
     if cfg!(target_os = "macos") && which("sips") {
         let fmt = match target_ext {
             ".jpg" => "jpeg",

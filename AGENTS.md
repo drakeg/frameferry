@@ -2,11 +2,14 @@
 
 ## Project specifics (take precedence over the shared rules below)
 
-- **Product:** a macOS/Linux CLI that pulls photos/videos from an iPhone/iPad (USB, via gphoto2/PTP), the macOS Photos app (via osxphotos) or any folder, and converts them into editor-friendly files (presets: `editor`, `prores`, `dnxhr`, `compat`, `shorts`, `original`).
+- **Product:** a macOS/Linux CLI and app that pull photos/videos from phones, cameras and memory cards (USB via gphoto2, or the card's folders), the macOS Photos app (via osxphotos) or any folder, and converts them into editor-friendly files (presets: `editor`, `prores`, `dnxhr`, `compat`, `shorts`, `original`).
 - **Plan:** `PLAN.md` has the epics, stories, roadmap and definition of done.
 - **Language:** Rust (stable, edition 2021). `cargo fmt`, `cargo clippy -D warnings` and `cargo test` must pass.
 - **Code:** `src/` — `sources.rs` (inputs), `probe.rs` (ffprobe), `presets.rs` (codecs, framing), `encoder.rs` (hardware H.264), `device.rs` (browse and copy from a phone), `edit.rs` (trim, join, name templates), `photos.rs` (Photos export), `settings.rs` (app settings), `disk.rs` (free space), `thumbs.rs` (previews), `convert.rs` (planning, manifest, workers), `main.rs` (clap CLI), `lib.rs`; desktop app in `src/bin/gui/` (egui; `browser.rs` is the iPhone view, `trim.rs` the trim window, `macos.rs` adds native drag-and-drop for Photos file promises) behind the default `gui` feature; end-to-end tests in `tests/cli.rs`. Docker builds use `--no-default-features` (CLI only). The Flatpak is built and smoke-tested in CI (`packaging/flatpak/`); read `docs/flathub.md` before touching anything meant for Flathub (AI tools may not write its manifest or PR).
 - **Never modify or delete originals.** Sources are read-only; outputs are written to a `.part` temp file and atomically renamed. The manifest (`OUT/.frameferry/manifest.json`) makes repeat runs incremental.
+- **CLI contract:** `docs/cli.md` is a promise to scripts. `tests/cli-contract.txt` lists every command and option, and tests compare it; after adding one, run `UPDATE_CONTRACT=1 cargo test --bin frameferry`. Never remove or rename an option, JSON field or exit code without a major version.
+- **Accessibility:** every new control needs a name and has to work from the keyboard; `src/bin/gui/access_tests.rs` checks both. Take text colors from `theme.rs`, which keeps them readable.
+- **Landing page:** `site/` is plain HTML without a build step. Don't claim an install method there before it works.
 - **Video rules:** always constant frame rate, even dimensions, `-map_metadata 0`; tone-map HDR to SDR unless `--keep-hdr`. Any new preset needs an integration test that checks codec + audio with ffprobe.
 - **Platforms:** CI must stay green on `ubuntu-latest` and `macos-latest`. No Windows-only or GPU-only code paths without a fallback.
 - **Test environment:** `docker compose run --rm test` (Linux) and `docker compose run --rm frameferry` against `./media/in`. No server, accounts or first-run admin setup apply — it is a local CLI.

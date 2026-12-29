@@ -1328,6 +1328,236 @@ fn name_templates() {
     assert!(out2.join("editor.jpg").exists() && out2.join("editor_2.jpg").exists());
 }
 
+fn keys(v: &serde_json::Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().unwrap().keys().map(|k| &**k).collect();
+    k.sort_unstable();
+    k
+}
+
+/// The fields and exit codes promised in docs/cli.md. Adding a field is fine; losing one is not.
+#[test]
+fn json_and_exit_code_contract() {
+    let d = tempfile::tempdir().unwrap();
+    let (src, out) = (d.path().join("in"), d.path().join("out"));
+    std::fs::create_dir(&src).unwrap();
+    let args = |more: &[&str]| {
+        let mut a = vec![
+            "convert",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ];
+        a.extend(["-p", "original", "--json", "-"]);
+        a.extend(more);
+        ff(&a)
+    };
+    // nothing to do: 1, and still a report
+    let o = args(&[]);
+    assert_eq!(o.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["summary"]["converted"], 0);
+    assert!(r["warnings"][0].as_str().unwrap().contains("no photos"));
+
+    std::fs::write(src.join("a.CR3"), "raw").unwrap();
+    let r = report(&args(&["--dry-run"]));
+    assert_eq!(r["files"][0]["status"], "planned");
+    let o = args(&[]);
+    assert_eq!(o.status.code(), Some(0));
+    let r = report(&o);
+    assert_eq!(r["schema"], 1);
+    assert_eq!(
+        keys(&r),
+        [
+            "dry_run",
+            "files",
+            "frameferry",
+            "out",
+            "preset",
+            "schema",
+            "seconds",
+            "summary",
+            "warnings"
+        ]
+    );
+    assert_eq!(
+        keys(&r["summary"]),
+        ["converted", "failed", "planned", "skipped", "verified"]
+    );
+    let f = &r["files"][0];
+    assert_eq!(
+        keys(f),
+        [
+            "dst", "error", "joined", "kind", "proxy", "seconds", "sha256", "src", "status",
+            "trim", "verified", "warning"
+        ]
+    );
+    assert_eq!(
+        (&f["kind"], &f["status"]),
+        (&"copy".into(), &"converted".into())
+    );
+    assert_eq!(report(&args(&[]))["files"][0]["status"], "skipped");
+
+    // a file that fails: 1
+    std::fs::write(src.join("broken.MOV"), "no video").unwrap();
+    let o = ff(&[
+        "convert",
+        src.to_str().unwrap(),
+        "-o",
+        d.path().join("out2").to_str().unwrap(),
+        "--json",
+        "-",
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["summary"]["failed"], 1);
+    // wrong usage: 2
+    assert_eq!(ff(&["convert"]).status.code(), Some(2));
+    assert_eq!(
+        ff(&["device", "-o", "x", "--since", "May"]).status.code(),
+        Some(2)
+    );
+
+    let r = report(&ff(&["presets", "--json"]));
+    assert_eq!(
+        keys(&r["presets"][0]),
+        ["name", "photo", "summary", "video"]
+    );
+    let o = ff(&["doctor", "--json"]);
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(keys(&r), ["checks", "frameferry", "ok", "os", "schema"]);
+    assert_eq!(keys(&r["checks"][0]), ["hint", "name", "ok", "required"]);
+    let o = ff(&["devices", "--json"]);
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(keys(&r), ["devices", "schema"]);
+}
+
+/// Interlaced 1440x1080 with wide pixels in an MPEG transport stream, as AVCHD camcorders record.
+fn make_avchd(path: &Path) {
+    run_ok(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=1440x1080:r=60000/1001:d=1")
+            .args(["-f", "lavfi", "-i", "sine=d=1"])
+            .args(["-vf", "interlace,setsar=4/3", "-c:v", "libx264"])
+            .args(["-flags", "+ilme+ildct", "-x264opts", "tff=1"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "ac3", "-f", "mpegts"])
+            .arg(path),
+    );
+}
+
+#[test]
+fn camera_card_converts() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (card, out) = (d.path().join("card"), d.path().join("out"));
+    for dir in [
+        "DCIM/100CANON",
+        "PRIVATE/AVCHD/BDMV/STREAM",
+        "PRIVATE/M4ROOT/THMBNL",
+        "backup",
+    ] {
+        std::fs::create_dir_all(card.join(dir)).unwrap();
+    }
+    std::fs::write(card.join("DCIM/100CANON/IMG_1.CR3"), "raw picture").unwrap();
+    std::fs::write(card.join("PRIVATE/M4ROOT/THMBNL/C1.JPG"), "x").unwrap();
+    std::fs::write(card.join("backup/old.jpg"), "x").unwrap();
+    let mts = card.join("PRIVATE/AVCHD/BDMV/STREAM/00000.MTS");
+    make_avchd(&mts);
+    // Android phones can record VP9 or AV1 in Matroska's little brother
+    run_ok(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-f", "matroska"])
+            .arg(card.join("DCIM/100CANON/clip.mkv")),
+    );
+    let run = |preset: &str, more: &[&str]| {
+        let out = out.join(preset);
+        let mut a = vec!["device", "--mount", card.to_str().unwrap()];
+        a.extend(["-o", out.to_str().unwrap(), "-p", preset, "--json", "-"]);
+        a.extend(more);
+        (report(&ff(&a)), out.clone())
+    };
+    let (r, o) = run("editor", &["--proxies"]);
+    assert_eq!(r["summary"]["converted"], 3, "{r}");
+    assert_eq!(
+        std::fs::read_to_string(o.join("100CANON/IMG_1.CR3")).unwrap(),
+        "raw picture"
+    );
+    assert!(o.join("100CANON/clip.mp4").exists());
+    let made = o.join("PRIVATE/AVCHD/BDMV/STREAM/00000.mp4");
+    let v = video_stream(&made);
+    assert_eq!(
+        (v["width"].as_u64(), v["height"].as_u64()),
+        (Some(1920), Some(1080))
+    );
+    assert_eq!(v["sample_aspect_ratio"], "1:1");
+    assert_eq!(v["r_frame_rate"], "30000/1001");
+    assert!(!matches!(
+        v["field_order"].as_str(),
+        Some("tt" | "bb" | "tb" | "bt")
+    ));
+    assert!(has_audio(&made));
+    // and again: nothing left to do
+    assert_eq!(run("editor", &["--proxies"]).0["summary"]["skipped"], 3);
+    // a cut without re-encoding stays a camcorder file
+    let (r, o) = run("original", &["--trim", "00000.MTS=0.2-0.8"]);
+    assert_eq!(r["summary"]["failed"], 0, "{r}");
+    let cut = o.join("PRIVATE/AVCHD/BDMV/STREAM/00000.MTS");
+    assert_eq!(video_stream(&cut)["codec_name"], "h264");
+    // joined with an ordinary clip
+    let (r, o) = run("compat", &["--join", "Both=00000.MTS,clip.mkv"]);
+    assert_eq!(r["summary"]["failed"], 0, "{r}");
+    let name = |f: &walkdir::DirEntry| f.file_name() == "Both.mp4";
+    let both = walkdir::WalkDir::new(&o).into_iter().flatten().find(name);
+    let v = video_stream(both.unwrap().path());
+    assert_eq!(v["width"].as_u64(), Some(1920));
+}
+
+#[test]
+fn camcorder_files_are_trimmed_exactly() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("in");
+    std::fs::create_dir(&src).unwrap();
+    let clip = src.join("a.MTS");
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x240:r=30:d=4",
+            ])
+            .args([
+                "-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264", "-g", "250",
+            ])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "ac3", "-f", "mpegts"])
+            .arg(&clip),
+    );
+    std::fs::copy(&clip, src.join("b.MTS")).unwrap();
+    let trims = ["--trim", "a.MTS=1.3-2.3", "--trim", "b.MTS=3-"];
+    convert_json(&src, &d.path().join("one"), &trims);
+    let one = d.path().join("one/a.mp4");
+    assert_eq!(frames(&one), 30);
+    assert!((seconds(&one) - 1.0).abs() < 0.05, "{}", seconds(&one));
+    assert!(has_audio(&one));
+    assert_eq!(frames(&d.path().join("one/b.mp4")), 30);
+    let join = [&trims[..], &["--join", "both=a.MTS,b.MTS"]].concat();
+    convert_json(&src, &d.path().join("two"), &join);
+    let both = d.path().join("two/both.mp4");
+    assert!((seconds(&both) - 2.0).abs() < 0.1, "{}", seconds(&both));
+    let kind = frameferry::sources::MediaKind::Video;
+    assert!(frameferry::thumbs::thumbnail(&clip, kind).is_ok());
+}
+
 /// Puts `script` on PATH as gphoto2 for this process's children; the tests that use it share one.
 #[cfg(target_os = "linux")]
 fn camera() -> &'static Path {
@@ -1449,6 +1679,36 @@ fn browse_and_fetch_with_gphoto2() {
     let e = dev.fetch(&items, &cam.join("no"), &go, &mut |_| {});
     assert!(e.is_err());
     std::fs::remove_file(cam.join("locked")).unwrap();
+    // the same through the command line: folders are kept, a second run copies nothing
+    let out = cam.join("cli");
+    let args = [
+        "device", "--via", "gphoto2", "-p", "original", "--json", "-", "-o",
+    ];
+    let run = |more: &[&str]| {
+        let o = ff(&[&args[..], &[out.to_str().unwrap()], more].concat());
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        (report(&o), err)
+    };
+    let (r, _) = run(&["--dry-run"]);
+    let plan = r["warnings"][0].as_str().unwrap();
+    assert!(plan.contains("would copy 5 new item(s)"), "{plan}");
+    let (r, err) = run(&["--camera", "iphone"]);
+    assert_eq!(r["summary"]["converted"], 5, "{r}");
+    assert!(
+        err.contains("staged 5 new file(s) from Apple iPhone"),
+        "{err}"
+    );
+    assert!(out.join("101APPLE/IMG_0001.JPG").exists());
+    let (r, err) = run(&[]);
+    assert_eq!(r["summary"]["skipped"], 5, "{r}");
+    assert!(err.contains("(5 already staged)"), "{err}");
+    let o = ff(&["device", "--via", "gphoto2", "-o", "x", "--camera", "nikon"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nikon"));
+    let r = report(&ff(&["devices", "--json"]));
+    assert_eq!(r["devices"][0]["name"], "Apple iPhone");
+    assert_eq!(r["devices"][0]["kind"], "usb");
+
     go.store(true, Ordering::Relaxed);
     let got = dev
         .fetch(&items, &cam.join("stop"), &go, &mut |_| {})

@@ -157,6 +157,26 @@ Batch 2 (PR `feat/sprint-3-batch-2`):
 
 **Not tested:** a physical iPhone; the new windows on macOS (built in CI only); the guides' steps inside each editor. E6.1 (landing page, demo video) moved to Sprint 7.
 
-## Sprint 7 — 1.0 readiness (next)
+## Sprint 7 — 1.0 readiness (2026-12-28)
 
-**Goal:** Stories E4.4, E1.4 and E6.1 in [PLAN.md](PLAN.md), and a stable CLI contract.
+**Goal:** Usable without a mouse, with any phone or camera, and safe to script.
+
+- [x] Keyboard: every control is reached with Tab and shows a clear focus ring; arrow keys, Home/End, Page Up/Down and range selection in the device view; focus stays put after removing or moving a row; Stop, Clear and the output folder have shortcuts; **Help → Keyboard Shortcuts**
+- [x] Screen readers: AccessKit is on; every control has a name, titles are headings, status messages are announced, and errors are text instead of a tooltip
+- [x] Text and status colors meet WCAG AA contrast in light and dark mode (tested)
+- [x] Android phones and cameras over USB; memory cards are found by themselves, in the app (**Switch to**) and with `frameferry devices`
+- [x] Card layouts of Sony, Canon and Panasonic (AVCHD, XAVC, MXF) without their thumbnails and low-resolution copies; Android's app data and preview caches are left out
+- [x] AVCHD, MXF, MKV, WebM and RAW; deinterlacing; square pixels; exact trims in camcorder files
+- [x] CLI contract: [docs/cli.md](docs/cli.md), `schema` in all JSON, `--json` for `devices`, `presets` and `doctor`, reports also when nothing was found; tests fail when a command, option, field or exit code changes
+- [x] Landing page (`site/`) with a before/after comparison made by FrameFerry, and a workflow that publishes it
+- [x] Fixed: `device` over gphoto2 put all folders of a phone into one, so a second `IMG_0001` was silently skipped; Cmd+Delete cleared the list while typing a file name
+- [ ] Turn on GitHub Pages (owner)
+- [ ] Real Android phone, camera and SD card; VoiceOver and Orca (owner)
+
+**Acceptance:** the app is driven by keyboard in tests, from choosing options to importing 60 items; a card with RAW, MKV and interlaced AVCHD converts and a second run finds nothing to do.
+
+**Not tested:** physical devices; listening with a real screen reader; the new windows on a Mac's screen (the same tests run there, without looking at them).
+
+## Sprint 8 — 1.0 (next)
+
+**Goal:** First public release: accounts and secrets, first tag, real-device results, demo video. Mostly waits on the owner's list in [PLAN.md](PLAN.md).

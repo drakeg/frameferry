@@ -23,6 +23,8 @@ pub struct TrimWindow {
     pictures: [Option<TextureHandle>; 2],
     ask: Sender<(usize, f64)>,
     ready: Receiver<(usize, Option<ColorImage>)>,
+    /// The keyboard starts at the first slider.
+    focused: bool,
 }
 
 fn loader(
@@ -75,6 +77,7 @@ impl TrimWindow {
             pictures: [None, None],
             ask,
             ready,
+            focused: false,
         })
     }
 
@@ -103,8 +106,11 @@ impl TrimWindow {
             ui.columns(2, |ui| {
                 for (i, ui) in ui.iter_mut().enumerate() {
                     let side = ui.available_width();
-                    let (rect, _) =
+                    let (rect, picture) =
                         ui.allocate_exact_size(egui::vec2(side, side * 0.75), egui::Sense::hover());
+                    let what = ["First picture", "Last picture"][i];
+                    picture
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, what));
                     ui.painter().rect_filled(
                         rect,
                         egui::CornerRadius::same(8),
@@ -130,12 +136,22 @@ impl TrimWindow {
                     };
                     ui.label(egui::RichText::new(label).strong());
                     ui.spacing_mut().slider_width = side - 90.0;
-                    ui.add(
-                        egui::Slider::new(value, range)
-                            .step_by(0.1)
-                            .custom_formatter(|t, _| format_time(t))
-                            .custom_parser(parse_time),
-                    );
+                    // named here: the slider's own text would be shown a second time
+                    let slider = ui
+                        .scope(|ui| {
+                            ui.add(
+                                egui::Slider::new(value, range)
+                                    .step_by(0.1)
+                                    .custom_formatter(|t, _| format_time(t))
+                                    .custom_parser(parse_time),
+                            )
+                        })
+                        .inner
+                        .accessible_name(format!("{label} of the part to keep"));
+                    if i == 0 && !self.focused {
+                        self.focused = true;
+                        slider.request_focus();
+                    }
                 }
             });
             ui.label(

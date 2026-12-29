@@ -301,7 +301,7 @@ pub fn install_menu() {
         add_item(&file, "Add Files…", act, "o", CMD, t, A::AddFiles as isize);
         add_item(
             &file,
-            "Import from iPhone…",
+            "Import from Device…",
             act,
             "i",
             CMD,
@@ -319,6 +319,7 @@ pub fn install_menu() {
         );
         add_sep(&file);
         add_item(&file, "Convert", act, "\r", CMD, t, A::Convert as isize);
+        add_item(&file, "Stop", act, ".", CMD, t, A::Stop as isize);
         add_item(&file, "Clear List", act, "\u{8}", CMD, t, A::Clear as isize);
         add_sep(&file);
         add_item(
@@ -388,6 +389,15 @@ pub fn install_menu() {
 
         let help = new_menu("Help");
         add_item(&help, "FrameFerry Help", act, "?", CMD, t, A::Help as isize);
+        add_item(
+            &help,
+            "Keyboard Shortcuts",
+            act,
+            "/",
+            CMD,
+            t,
+            A::Shortcuts as isize,
+        );
         add_item(&help, "Report an Issue…", act, "", 0, t, A::Issues as isize);
         attach(&bar, "Help", &help);
 
