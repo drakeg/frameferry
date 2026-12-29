@@ -53,9 +53,25 @@ pub struct VideoInfo {
     pub duration: Option<f64>,
     /// Stored sideways: players turn it by a quarter, so width and height swap.
     pub turned: bool,
+    /// Camcorder video made of half pictures (AVCHD 50i/60i); needs deinterlacing.
+    pub interlaced: bool,
+    /// Pixels that aren't square (1440x1080 camcorder video). `width` is already the shown one.
+    pub stretched: bool,
 }
 
 impl VideoInfo {
+    /// Filters that turn camcorder video into whole pictures with square pixels.
+    pub fn cleanup(&self) -> Vec<String> {
+        let mut f = vec![];
+        if self.interlaced {
+            f.push("bwdif=mode=send_frame:deint=interlaced".into());
+        }
+        if self.stretched {
+            f.push("scale=trunc(iw*sar/2)*2:ih,setsar=1".into());
+        }
+        f
+    }
+
     /// Width and height as shown, after rotation.
     pub fn display_size(&self) -> (u32, u32) {
         if self.turned {
@@ -81,6 +97,8 @@ impl Default for VideoInfo {
             aux_video: 0,
             duration: None,
             turned: false,
+            interlaced: false,
+            stretched: false,
         }
     }
 }
@@ -135,6 +153,16 @@ pub fn parse(data: &Value) -> VideoInfo {
     info.duration = seconds(s).or_else(|| seconds(&data["format"]));
     info.width = s["width"].as_u64().unwrap_or(0) as u32;
     info.height = s["height"].as_u64().unwrap_or(0) as u32;
+    info.interlaced = matches!(s["field_order"].as_str(), Some("tt" | "bb" | "tb" | "bt"));
+    let sar = s["sample_aspect_ratio"]
+        .as_str()
+        .and_then(|r| r.split_once(':'))
+        .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
+        .filter(|r| r.is_finite() && *r > 0.0 && (r - 1.0).abs() > 0.01);
+    if let Some(r) = sar {
+        info.stretched = true;
+        info.width = (f64::from(info.width) * r / 2.0) as u32 * 2;
+    }
     info.turned = s["side_data_list"]
         .as_array()
         .into_iter()

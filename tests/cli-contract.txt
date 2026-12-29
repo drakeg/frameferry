@@ -1,0 +1,73 @@
+convert
+  <SOURCE> required
+  --out -o <OUT> required
+  --preset -p <PRESET> one of editor|prores|dnxhr|compat|shorts|original default editor
+  --layout <LAYOUT> one of mirror|flat|date default mirror
+  --live-photos <LIVE_PHOTOS> one of both|still|video default both
+  --keep-hdr
+  --jobs -j <JOBS> default 2
+  --dry-run -n
+  --force
+  --slomo <SLOMO> one of keep|slow|realtime default keep
+  --no-metadata
+  --proxies
+  --encoder <ENCODER> one of software|auto|videotoolbox|nvenc|vaapi default software
+  --verify
+  --name <TEMPLATE>
+  --trim <FILE=START-END> repeatable
+  --join <NAME=FILE,FILE,...> repeatable
+  --json <PATH>
+  --no-progress
+device
+  --out -o <OUT> required
+  --preset -p <PRESET> one of editor|prores|dnxhr|compat|shorts|original default editor
+  --layout <LAYOUT> one of mirror|flat|date default mirror
+  --live-photos <LIVE_PHOTOS> one of both|still|video default both
+  --keep-hdr
+  --jobs -j <JOBS> default 2
+  --dry-run -n
+  --force
+  --slomo <SLOMO> one of keep|slow|realtime default keep
+  --no-metadata
+  --proxies
+  --encoder <ENCODER> one of software|auto|videotoolbox|nvenc|vaapi default software
+  --verify
+  --name <TEMPLATE>
+  --trim <FILE=START-END> repeatable
+  --join <NAME=FILE,FILE,...> repeatable
+  --json <PATH>
+  --no-progress
+  --staging <STAGING>
+  --via <VIA> one of auto|gphoto2|ifuse default auto
+  --mount <MOUNT>
+  --camera <NAME>
+  --since <DATE>
+photos
+  --out -o <OUT> required
+  --preset -p <PRESET> one of editor|prores|dnxhr|compat|shorts|original default editor
+  --layout <LAYOUT> one of mirror|flat|date default mirror
+  --live-photos <LIVE_PHOTOS> one of both|still|video default both
+  --keep-hdr
+  --jobs -j <JOBS> default 2
+  --dry-run -n
+  --force
+  --slomo <SLOMO> one of keep|slow|realtime default keep
+  --no-metadata
+  --proxies
+  --encoder <ENCODER> one of software|auto|videotoolbox|nvenc|vaapi default software
+  --verify
+  --name <TEMPLATE>
+  --trim <FILE=START-END> repeatable
+  --join <NAME=FILE,FILE,...> repeatable
+  --json <PATH>
+  --no-progress
+  --staging <STAGING>
+  --album <ALBUM> repeatable
+  --since <DATE>
+  --library <LIBRARY>
+devices
+  --json
+presets
+  --json
+doctor
+  --json

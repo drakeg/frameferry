@@ -1,15 +1,18 @@
-//! FrameFerry: pull photos/videos from iPhone, iPad or Apple Photos and convert them for video editors.
+//! FrameFerry: pull photos/videos from phones, cameras or Apple Photos and convert them for video
+//! editors. What scripts may rely on is written down in docs/cli.md.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use frameferry::convert::{self, Event, Layout, Options, SlowMo};
 use frameferry::edit::{Join, Template, Trim};
 use frameferry::encoder::{self, Encoder};
-use frameferry::{presets, sources};
+use frameferry::{device, disk, presets, sources};
+use serde_json::json;
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 #[derive(Parser)]
@@ -21,25 +24,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Convert a folder (AirDrop, Image Capture, a mounted iPhone, a backup)
+    /// Convert a folder (AirDrop, a memory card, a mounted phone, a backup)
     Convert {
         source: PathBuf,
         #[command(flatten)]
         common: Common,
     },
-    /// Pull from a USB-connected iPhone/iPad, then convert
+    /// Pull from a phone, camera or memory card, then convert
     Device {
         #[command(flatten)]
         common: Common,
         /// Where originals are copied (default OUT/.frameferry/staging)
         #[arg(long)]
         staging: Option<PathBuf>,
-        /// How to reach the device: gphoto2 (PTP) or ifuse (mounted folder)
+        /// How to reach the device: gphoto2 (USB) or ifuse (iPhone/iPad as a folder)
         #[arg(long, value_enum, default_value = "auto")]
         via: sources::Via,
-        /// Read an iPhone/iPad that is already mounted (e.g. by ifuse) at this folder
+        /// Read a phone or card that is already mounted at this folder
         #[arg(long)]
         mount: Option<PathBuf>,
+        /// Which device or card to use: part of its name, its port or its folder (see `devices`)
+        #[arg(long, value_name = "NAME", conflicts_with = "mount")]
+        camera: Option<String>,
+        /// Only items on/after this date, YYYY-MM-DD
+        #[arg(long, value_name = "DATE", value_parser = parse_day)]
+        since: Option<i64>,
     },
     /// Export from the macOS Photos app (incl. iCloud originals), then convert
     Photos {
@@ -51,16 +60,42 @@ enum Cmd {
         #[arg(long)]
         album: Vec<String>,
         /// Only items on/after this date, YYYY-MM-DD
-        #[arg(long)]
+        #[arg(long, value_name = "DATE")]
         since: Option<String>,
         /// Path to a .photoslibrary (default: system library)
         #[arg(long)]
         library: Option<PathBuf>,
     },
+    /// List connected phones, cameras and memory cards
+    Devices {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List output presets
-    Presets,
+    Presets {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Check required tools and connected devices
-    Doctor,
+    Doctor {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Start of a day here, as a Unix time.
+fn parse_day(s: &str) -> Result<i64, String> {
+    let day = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| "expected a date like 2026-12-28".to_string())?;
+    let start = day.and_time(chrono::NaiveTime::MIN);
+    // midnight can be missing or doubled where the clocks change
+    match start.and_local_timezone(chrono::Local).earliest() {
+        Some(t) => Ok(t.timestamp()),
+        None => Ok(start.and_utc().timestamp()),
+    }
 }
 
 #[derive(Args)]
@@ -126,6 +161,57 @@ impl Common {
         explicit
             .clone()
             .unwrap_or_else(|| self.out.join(".frameferry/staging"))
+    }
+
+    fn json_to_stdout(&self) -> bool {
+        self.json.as_deref() == Some(Path::new("-"))
+    }
+
+    fn options(&self, trims: HashMap<PathBuf, Trim>, joins: Vec<Join>) -> Result<Options> {
+        Ok(Options {
+            trims,
+            joins,
+            names: self.name.clone(),
+            layout: self.layout,
+            keep_hdr: self.keep_hdr,
+            jobs: self.jobs,
+            dry_run: self.dry_run,
+            force: self.force,
+            slomo: self.slomo,
+            metadata: !self.no_metadata,
+            proxies: self.proxies,
+            encoder: self.encoder,
+            verify: self.verify,
+            ..Options::new(presets::get(&self.preset)?, self.out.clone())
+        })
+    }
+
+    /// Print the one-line result, and write the report when one was asked for.
+    fn finish(&self, summary: &str, rep: &convert::Report, opts: &Options) -> Result<()> {
+        let Some(path) = &self.json else {
+            println!("{summary}");
+            return Ok(());
+        };
+        let text = serde_json::to_string_pretty(&rep.to_json(opts))?;
+        if self.json_to_stdout() {
+            println!("{text}");
+            eprintln!("{summary}");
+        } else {
+            std::fs::write(path, text + "\n")
+                .with_context(|| format!("writing {}", path.display()))?;
+            println!("{summary} (report: {})", path.display());
+        }
+        Ok(())
+    }
+
+    /// Nothing was converted, because of `why`; scripts still get their report.
+    fn finish_empty(&self, why: &str, mut warnings: Vec<String>) -> Result<()> {
+        warnings.push(why.into());
+        let rep = convert::Report {
+            warnings,
+            ..Default::default()
+        };
+        self.finish(why, &rep, &self.options(HashMap::new(), vec![])?)
     }
 }
 
@@ -312,30 +398,17 @@ fn edits(
     Ok((trims, joins))
 }
 
-fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
+/// `problems` are files the import step could not copy: reported, and the run counts as failed.
+fn convert_folder(root: &Path, c: &Common, problems: Vec<String>) -> Result<ExitCode> {
     let files = convert::without_outputs(sources::scan_folder(root), &c.out);
     let files = sources::filter_live_photos(files, &c.live_photos);
     if files.is_empty() {
-        println!("no photos or videos found in {}", root.display());
+        let why = format!("no photos or videos found in {}", root.display());
+        c.finish_empty(&why, problems)?;
         return Ok(ExitCode::from(1));
     }
     let (trims, joins) = edits(c, &files, root)?;
-    let opts = Options {
-        trims,
-        joins,
-        names: c.name.clone(),
-        layout: c.layout,
-        keep_hdr: c.keep_hdr,
-        jobs: c.jobs,
-        dry_run: c.dry_run,
-        force: c.force,
-        slomo: c.slomo,
-        metadata: !c.no_metadata,
-        proxies: c.proxies,
-        encoder: c.encoder,
-        verify: c.verify,
-        ..Options::new(presets::get(&c.preset)?, c.out.clone())
-    };
+    let opts = c.options(trims, joins)?;
     let jobs = convert::plan(&files, root, &opts)?;
     let low_space = convert::check_space(&jobs, &opts)
         .filter(|s| s.is_short())
@@ -346,8 +419,7 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     let progress = Progress::new(c);
     let mut rep = convert::run(jobs, &opts, &|e| progress.event(e))?;
     progress.finish();
-    let json_stdout = c.json.as_deref() == Some(Path::new("-"));
-    if opts.dry_run && !json_stdout {
+    if opts.dry_run && !c.json_to_stdout() {
         for f in &rep.files {
             if f.outcome == convert::Outcome::Planned {
                 let more = match f.parts.len() {
@@ -366,7 +438,10 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     for w in &rep.warnings {
         eprintln!("warning: {w}");
     }
-    rep.warnings.extend(low_space); // printed before the run; the report should have it too
+    // printed before the run; the report should have them too
+    rep.warnings.extend(low_space);
+    let failed = !rep.failed.is_empty() || !problems.is_empty();
+    rep.warnings.extend(problems);
     let mut summary = format!(
         "done: {} converted, {} already done, {} failed",
         rep.done.len(),
@@ -376,164 +451,271 @@ fn convert_folder(root: &Path, c: &Common) -> Result<ExitCode> {
     if opts.verify && !opts.dry_run {
         summary += &format!(", {} verified", rep.verified());
     }
-    match &c.json {
-        Some(p) => {
-            let text = serde_json::to_string_pretty(&rep.to_json(&opts))?;
-            if json_stdout {
-                println!("{text}");
-                eprintln!("{summary}");
-            } else {
-                std::fs::write(p, text + "\n")?;
-                println!("{summary} (report: {})", p.display());
-            }
-        }
-        None => println!("{summary}"),
-    }
-    Ok(ExitCode::from(u8::from(!rep.failed.is_empty())))
+    c.finish(&summary, &rep, &opts)?;
+    Ok(ExitCode::from(u8::from(failed)))
 }
 
-fn doctor() -> ExitCode {
-    let mut ok = true;
-    let mut check = |label: &str, good: bool, hint: &str, required: bool| {
-        ok &= good || !required;
-        let mark = if good {
-            "ok"
-        } else if required {
-            "MISSING"
-        } else {
-            "optional"
-        };
-        println!(
-            "  [{mark}] {label}{}",
-            if good {
-                String::new()
-            } else {
-                format!("  -> {hint}")
+/// Copy new items off a phone, camera or card into `staging`, then convert them.
+fn import(
+    dev: &device::Device,
+    staging: &Path,
+    since: Option<i64>,
+    c: &Common,
+) -> Result<ExitCode> {
+    let go = AtomicBool::new(false);
+    let plan = dev.plan(staging, since, &go)?;
+    let what = format!(
+        "{} new item(s) ({}) from {}",
+        plan.todo.len(),
+        disk::human(plan.bytes()),
+        dev.name
+    );
+    if c.dry_run {
+        let why = format!("would copy {what} to {}", staging.display());
+        c.finish_empty(&why, vec![])?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    eprintln!("copying {what}");
+    let live = !c.no_progress && std::io::stderr().is_terminal();
+    let total = plan.bytes();
+    let pulled = dev.pull(&plan, staging, &go, &mut |n| {
+        if live && total > 0 {
+            let permille = (n.min(total) as f64 / total as f64 * 1000.0) as usize;
+            eprint!(
+                "\r\x1b[2K{} {} of {}",
+                bar(permille, 1000, 30),
+                disk::human(n),
+                disk::human(total)
+            );
+        }
+    })?;
+    if live && total > 0 {
+        eprintln!();
+    }
+    eprintln!(
+        "staged {} new file(s) from {} ({} already staged)",
+        pulled.copied, dev.name, pulled.staged
+    );
+    for f in &pulled.failed {
+        eprintln!("warning: {f}");
+    }
+    convert_folder(staging, c, pulled.failed)
+}
+
+fn print_json(v: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn list_devices(json: bool) -> Result<ExitCode> {
+    let mut found = device::connected();
+    found.extend(device::cards());
+    let kind = |f: &device::Found| if f.path.is_some() { "folder" } else { "usb" };
+    if json {
+        let list: Vec<_> = found
+            .iter()
+            .map(|f| {
+                json!({
+                    "kind": kind(f),
+                    "name": f.name,
+                    "port": f.port,
+                    "path": f.path.as_ref().map(|p| p.to_string_lossy()),
+                })
+            })
+            .collect();
+        print_json(&json!({"schema": convert::JSON_SCHEMA, "devices": list}))?;
+    } else {
+        for f in &found {
+            let path = f.path.as_ref().map(|p| p.display().to_string());
+            let at = path.or(f.port.clone()).unwrap_or_default();
+            println!("{:7} {}  {at}", kind(f), f.name);
+        }
+        if found.is_empty() {
+            println!("no phone, camera or memory card found");
+            if !sources::which("gphoto2") {
+                eprintln!("gphoto2 is not installed, so USB devices can't be seen (see `doctor`)");
             }
-        );
-    };
+        }
+    }
+    Ok(ExitCode::from(u8::from(found.is_empty())))
+}
+
+fn list_presets(json: bool) -> Result<()> {
+    if !json {
+        for p in presets::PRESETS {
+            println!("{:9} {}", p.name, p.summary);
+        }
+        return Ok(());
+    }
+    let list: Vec<_> = presets::PRESETS
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "summary": p.summary,
+                "video": (!p.copy_video).then(|| p.video_ext.trim_start_matches('.')),
+                "photo": p.image_ext.map(|e| e.trim_start_matches('.')),
+            })
+        })
+        .collect();
+    print_json(&json!({"schema": convert::JSON_SCHEMA, "presets": list}))
+}
+
+/// One tool that `doctor` looks for.
+struct Check {
+    /// Stable name for scripts.
+    id: &'static str,
+    label: &'static str,
+    ok: bool,
+    required: bool,
+    hint: String,
+    /// Printed below the check.
+    notes: Vec<String>,
+}
+
+fn checks() -> Vec<Check> {
     let mac = cfg!(target_os = "macos");
-    let pkg = if mac {
-        "brew install"
-    } else {
-        "sudo apt install"
-    };
-    println!(
-        "frameferry {} on {}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS
-    );
-    check(
-        "ffmpeg",
-        sources::which("ffmpeg"),
-        &format!("{pkg} ffmpeg"),
-        true,
-    );
-    check(
-        "ffprobe",
-        sources::which("ffprobe"),
-        &format!("{pkg} ffmpeg"),
-        true,
-    );
-    if sources::which("ffmpeg") {
-        let filters = Command::new("ffmpeg")
-            .args(["-hide_banner", "-filters"])
-            .output();
-        let z = filters.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(" zscale "));
-        check(
-            "ffmpeg zscale (best HDR tone-mapping; swscale is used without it)",
-            z,
-            "optional: an ffmpeg build with libzimg",
-            false,
-        );
-    }
-    if mac {
-        check(
-            "sips (HEIC stills)",
-            sources::which("sips"),
-            "built into macOS",
-            true,
-        );
-    } else {
-        check(
-            "heif-convert (HEIC stills)",
-            sources::which("heif-convert"),
-            "sudo apt install libheif-examples",
-            false,
-        );
-    }
-    check(
-        "exiftool (GPS/camera metadata on converted files)",
-        sources::which("exiftool"),
+    let install = |brew: &str, apt: &str| {
         if mac {
-            "brew install exiftool"
+            format!("brew install {brew}")
         } else {
-            "sudo apt install libimage-exiftool-perl"
-        },
-        false,
-    );
-    check(
-        "gphoto2 (iPhone/iPad over USB)",
-        sources::which("gphoto2"),
-        &format!("{pkg} gphoto2"),
-        false,
-    );
-    if sources::which("gphoto2") {
-        let devs = sources::detect_devices();
-        println!(
-            "     devices: {}",
-            if devs.is_empty() {
-                "none connected".into()
-            } else {
-                devs.join(", ")
-            }
-        );
-    }
+            format!("sudo apt install {apt}")
+        }
+    };
+    let tool = |id, label, required, hint| Check {
+        id,
+        label,
+        ok: sources::which(id),
+        required,
+        hint,
+        notes: vec![],
+    };
+    let list = |v: Vec<String>| {
+        if v.is_empty() {
+            "none connected".into()
+        } else {
+            v.join(", ")
+        }
+    };
+    let mut all = vec![
+        tool("ffmpeg", "ffmpeg", true, install("ffmpeg", "ffmpeg")),
+        tool("ffprobe", "ffprobe", true, install("ffmpeg", "ffmpeg")),
+    ];
     if sources::which("ffmpeg") {
-        let engine = if frameferry::convert::tonemap_filter().starts_with("zscale") {
+        let zscale = convert::tonemap_filter().starts_with("zscale");
+        let engine = if zscale {
             "zscale + tonemap"
         } else {
             "swscale (no zscale in this ffmpeg)"
         };
-        println!("     HDR tone-mapping: {engine}");
-        println!(
-            "     hardware H.264 (--encoder auto): {}",
-            match encoder::detect() {
-                Encoder::Software => "none found, uses software",
-                e => e.name(),
-            }
-        );
+        let hardware = match encoder::detect() {
+            Encoder::Software => "none found, uses software",
+            e => e.name(),
+        };
+        all.push(Check {
+            id: "zscale",
+            label: "ffmpeg zscale (best HDR tone-mapping; swscale is used without it)",
+            ok: zscale,
+            required: false,
+            hint: "optional: an ffmpeg build with libzimg".into(),
+            notes: vec![
+                format!("HDR tone-mapping: {engine}"),
+                format!("hardware H.264 (--encoder auto): {hardware}"),
+            ],
+        });
     }
-    check(
-        "ifuse (iPhone/iPad as a mounted folder; alternative to gphoto2)",
-        sources::which("ifuse"),
-        if mac {
-            "install macFUSE, then brew install gromgit/fuse/ifuse-mac"
-        } else {
-            "sudo apt install ifuse libimobiledevice-utils"
-        },
+    all.push(if mac {
+        tool(
+            "sips",
+            "sips (HEIC stills)",
+            true,
+            "built into macOS".into(),
+        )
+    } else {
+        let hint = install("", "libheif-examples");
+        tool("heif-convert", "heif-convert (HEIC stills)", false, hint)
+    });
+    all.push(tool(
+        "exiftool",
+        "exiftool (GPS/camera metadata on converted files)",
         false,
+        install("exiftool", "libimage-exiftool-perl"),
+    ));
+    let mut gphoto2 = tool(
+        "gphoto2",
+        "gphoto2 (phones and cameras over USB)",
+        false,
+        install("gphoto2", "gphoto2"),
+    );
+    if gphoto2.ok {
+        let found = device::connected().into_iter().map(|f| f.name).collect();
+        gphoto2.notes.push(format!("devices: {}", list(found)));
+    }
+    all.push(gphoto2);
+    let mut ifuse = tool(
+        "ifuse",
+        "ifuse (iPhone/iPad as a mounted folder; alternative to gphoto2)",
+        false,
+        if mac {
+            "install macFUSE, then brew install gromgit/fuse/ifuse-mac".into()
+        } else {
+            install("", "ifuse libimobiledevice-utils")
+        },
     );
     if sources::which("idevice_id") {
-        let ids = sources::detect_ifuse_devices();
-        println!(
-            "     libimobiledevice: {}",
-            if ids.is_empty() {
-                "none connected".into()
-            } else {
-                ids.join(", ")
-            }
-        );
+        let ids = list(sources::detect_ifuse_devices());
+        ifuse.notes.push(format!("libimobiledevice: {ids}"));
     }
+    all.push(ifuse);
     if mac {
-        check(
+        all.push(tool(
+            "osxphotos",
             "osxphotos (Photos library)",
-            sources::which("osxphotos"),
-            "pipx install osxphotos",
             false,
-        );
+            "pipx install osxphotos".into(),
+        ));
     }
-    ExitCode::from(u8::from(!ok))
+    all
+}
+
+fn doctor(json: bool) -> Result<ExitCode> {
+    let all = checks();
+    let ok = all.iter().all(|c| c.ok || !c.required);
+    let (version, os) = (env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+    if json {
+        let list: Vec<_> = all
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.id,
+                    "ok": c.ok,
+                    "required": c.required,
+                    "hint": (!c.ok).then_some(&c.hint),
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "schema": convert::JSON_SCHEMA,
+            "frameferry": version,
+            "os": os,
+            "ok": ok,
+            "checks": list,
+        }))?;
+    } else {
+        println!("frameferry {version} on {os}");
+        for c in &all {
+            let (mark, hint) = match (c.ok, c.required) {
+                (true, _) => ("ok", String::new()),
+                (false, true) => ("MISSING", format!("  -> {}", c.hint)),
+                (false, false) => ("optional", format!("  -> {}", c.hint)),
+            };
+            println!("  [{mark}] {}{hint}", c.label);
+            for n in &c.notes {
+                println!("     {n}");
+            }
+        }
+    }
+    Ok(ExitCode::from(u8::from(!ok)))
 }
 
 fn real_main() -> Result<ExitCode> {
@@ -543,30 +725,30 @@ fn real_main() -> Result<ExitCode> {
                 eprintln!("not a folder: {}", source.display());
                 return Ok(ExitCode::from(2));
             }
-            convert_folder(&source, &common)
+            convert_folder(&source, &common, vec![])
         }
         Cmd::Device {
             common,
             staging,
             via,
             mount,
+            camera,
+            since,
         } => {
             let staging = common.staging(&staging);
-            let via = if mount.is_some() {
-                sources::Via::Ifuse
-            } else {
-                sources::resolve_via(via)
-            };
-            let root = match via {
-                sources::Via::Ifuse => {
-                    sources::pull_via_ifuse(&staging, mount.as_deref(), common.dry_run)?
+            let ifuse = mount.is_some()
+                || (camera.is_none() && sources::resolve_via(via) == sources::Via::Ifuse);
+            if !ifuse {
+                let go = AtomicBool::new(false);
+                let dev = device::Device::open_named(via, camera.as_deref(), &go)?;
+                return import(&dev, &staging, since, &common);
+            }
+            match sources::pull_via_ifuse(&staging, mount.as_deref(), since, common.dry_run)? {
+                Some(plan) => {
+                    common.finish_empty(&plan, vec![])?;
+                    Ok(ExitCode::SUCCESS)
                 }
-                _ => sources::pull_from_device(&staging, common.dry_run)?,
-            };
-            if common.dry_run {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                convert_folder(&root, &common)
+                None => convert_folder(&staging, &common, vec![]),
             }
         }
         Cmd::Photos {
@@ -581,21 +763,18 @@ fn real_main() -> Result<ExitCode> {
                 since: since.as_deref(),
                 library: library.as_deref(),
             };
-            let root =
-                sources::export_photos_library(&common.staging(&staging), &q, common.dry_run)?;
-            if common.dry_run {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                convert_folder(&root, &common)
+            let staging = common.staging(&staging);
+            match sources::export_photos_library(&staging, &q, common.dry_run)? {
+                Some(plan) => {
+                    common.finish_empty(&plan, vec![])?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                None => convert_folder(&staging, &common, vec![]),
             }
         }
-        Cmd::Presets => {
-            for p in presets::PRESETS {
-                println!("{:9} {}", p.name, p.summary);
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Cmd::Doctor => Ok(doctor()),
+        Cmd::Devices { json } => list_devices(json),
+        Cmd::Presets { json } => list_presets(json).map(|()| ExitCode::SUCCESS),
+        Cmd::Doctor { json } => doctor(json),
     }
 }
 
@@ -630,6 +809,69 @@ mod tests {
         assert!(s.apply(done).unwrap().contains("warning"));
         assert_eq!(s.permille(), 500);
         assert!(s.line().ends_with("50% 1/2 a.mp4"), "{}", s.line());
+    }
+
+    /// Every command and option, one per line, without the help texts.
+    fn contract() -> String {
+        use clap::CommandFactory;
+        let mut s = String::new();
+        for cmd in Cli::command().get_subcommands() {
+            s += &format!("{}\n", cmd.get_name());
+            for a in cmd.get_arguments() {
+                let long = a.get_long().map(|l| format!("--{l}"));
+                let short = a.get_short().map(|c| format!("-{c}"));
+                let names: Vec<String> = long.into_iter().chain(short).collect();
+                let value = a.get_value_names().unwrap_or_default().join(" ");
+                let takes = a.get_action().takes_values();
+                s += "  ";
+                s += &match (names.is_empty(), takes) {
+                    (true, _) => format!("<{value}>"),
+                    (false, true) => format!("{} <{value}>", names.join(" ")),
+                    (false, false) => names.join(" "),
+                };
+                if a.is_required_set() {
+                    s += " required";
+                }
+                if matches!(a.get_action(), clap::ArgAction::Append) {
+                    s += " repeatable";
+                }
+                if takes {
+                    let of: Vec<String> = a
+                        .get_possible_values()
+                        .iter()
+                        .map(|v| v.get_name().to_string())
+                        .collect();
+                    if !of.is_empty() {
+                        s += &format!(" one of {}", of.join("|"));
+                    }
+                    for d in a.get_default_values() {
+                        s += &format!(" default {}", d.to_string_lossy());
+                    }
+                }
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    /// Scripts depend on these. A line that disappears or changes breaks them (docs/cli.md);
+    /// after adding something, run the test with UPDATE_CONTRACT=1.
+    #[test]
+    fn command_line_contract() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cli-contract.txt");
+        let now = contract();
+        if std::env::var_os("UPDATE_CONTRACT").is_some() {
+            std::fs::write(&file, &now).unwrap();
+        }
+        let agreed = std::fs::read_to_string(&file).unwrap_or_default();
+        assert_eq!(now, agreed, "the command line changed; see docs/cli.md");
+    }
+
+    #[test]
+    fn days() {
+        assert!(parse_day("28.12.2026").is_err());
+        let day = parse_day("2026-12-28").unwrap();
+        assert_eq!(parse_day("2026-12-29").unwrap() - day, 86400);
     }
 
     #[test]

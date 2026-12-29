@@ -1,4 +1,4 @@
-//! Media sources: a folder, an iPhone/iPad over USB (gphoto2), or the macOS Photos library (osxphotos).
+//! Media sources: a folder or memory card, a phone or camera over USB, or the macOS Photos library.
 
 use crate::disk::{free_space, Space};
 use anyhow::{bail, Context, Result};
@@ -8,9 +8,16 @@ use std::process::Command;
 use walkdir::WalkDir;
 
 pub const IMAGE_EXTS: &[&str] = &[
-    "heic", "heif", "jpg", "jpeg", "png", "dng", "tif", "tiff", "gif", "webp",
+    "heic", "heif", "hif", "jpg", "jpeg", "png", "tif", "tiff", "gif", "webp",
 ];
-pub const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v", "3gp", "avi"];
+/// Camera RAW: always copied unchanged, because photo editors develop these themselves.
+pub const RAW_EXTS: &[&str] = &[
+    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "sr2", "srf", "raf", "rw2", "orf", "pef",
+    "srw", "x3f", "gpr",
+];
+pub const VIDEO_EXTS: &[&str] = &[
+    "mov", "mp4", "m4v", "3gp", "3g2", "avi", "mts", "m2ts", "mpg", "mpeg", "mkv", "webm", "mxf",
+];
 
 pub fn ext_of(p: &Path) -> String {
     p.extension()
@@ -19,8 +26,17 @@ pub fn ext_of(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+pub fn is_raw(p: &Path) -> bool {
+    RAW_EXTS.contains(&ext_of(p).as_str())
+}
+
+/// HEIC under any of its names; Canon, Sony and Fujifilm cameras write `.HIF`.
+pub fn is_heic(p: &Path) -> bool {
+    matches!(ext_of(p).as_str(), "heic" | "heif" | "hif")
+}
+
 pub fn is_image(p: &Path) -> bool {
-    IMAGE_EXTS.contains(&ext_of(p).as_str())
+    IMAGE_EXTS.contains(&ext_of(p).as_str()) || is_raw(p)
 }
 
 pub fn is_video(p: &Path) -> bool {
@@ -69,8 +85,12 @@ pub fn sniff(b: &[u8]) -> Option<MediaKind> {
         || b.starts_with(b"GIF8")
         || b.starts_with(b"II*\0")
         || b.starts_with(b"MM\0*")
+        || b.starts_with(b"FUJIFILMCCD-RAW")
     {
         return Some(Photo);
+    }
+    if b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some(Video); // Matroska and WebM
     }
     if b.len() >= 12 && &b[..4] == b"RIFF" {
         return match &b[8..12] {
@@ -90,7 +110,8 @@ pub fn sniff(b: &[u8]) -> Option<MediaKind> {
     }
     if b.len() >= 12 && &b[4..8] == b"ftyp" {
         return Some(match &b[8..12] {
-            b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" | b"avif" => Photo,
+            // "crx " is Canon's CR3
+            b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1" | b"avif" | b"crx " => Photo,
             _ => Video,
         });
     }
@@ -119,11 +140,23 @@ pub fn which(tool: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Every media file under `root`, sorted; skips hidden folders, `._` files and AAE sidecars.
+/// Sony cards keep previews and low-resolution copies of every clip beside the real ones.
+fn is_camera_extra(e: &walkdir::DirEntry) -> bool {
+    let above = e.path().parent().and_then(Path::file_name);
+    e.file_type().is_dir()
+        && above.is_some_and(|a| a == "M4ROOT")
+        && (e.file_name() == "THMBNL" || e.file_name() == "SUB")
+}
+
+/// Every media file under `root`, sorted; skips hidden folders, `._` files, AAE sidecars and the
+/// previews cameras store.
 pub fn scan_folder(root: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| {
+            let hidden = e.file_name().to_string_lossy().starts_with('.');
+            e.depth() == 0 || !(hidden || is_camera_extra(e))
+        })
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
@@ -131,6 +164,64 @@ pub fn scan_folder(root: &Path) -> Vec<PathBuf> {
         .collect();
     found.sort();
     found
+}
+
+/// Folders where phones and cameras put what they shoot.
+const CAMERA_DIRS: &[&str] = &[
+    "DCIM",
+    "PRIVATE/AVCHD",
+    "AVCHD",
+    "PRIVATE/M4ROOT/CLIP",
+    "M4ROOT/CLIP",
+    "XDROOT/Clip",
+    "MP_ROOT",
+];
+
+/// The camera folders of a memory card or a mounted phone; empty for any other folder.
+pub fn camera_folders(root: &Path) -> Vec<PathBuf> {
+    let here = |r: &Path| -> Vec<PathBuf> {
+        let dirs = CAMERA_DIRS.iter().map(|d| r.join(d));
+        dirs.filter(|d| d.is_dir()).collect()
+    };
+    let found = here(root);
+    if !found.is_empty() {
+        return found;
+    }
+    // a mounted Android phone shows its storages first ("Internal storage", "SD card")
+    let mut storages: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("DCIM").is_dir() && p.join("Android").is_dir())
+        .collect();
+    storages.sort();
+    storages.iter().flat_map(|s| here(s)).collect()
+}
+
+/// Media on a card or mounted phone: its camera folders, or all of `root` when it has none.
+pub fn scan_card(root: &Path) -> Vec<PathBuf> {
+    let folders = camera_folders(root);
+    if folders.is_empty() {
+        return scan_folder(root);
+    }
+    let mut found: Vec<PathBuf> = folders.iter().flat_map(|f| scan_folder(f)).collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// `Internal storage/DCIM/Camera` -> `Camera`; paths without a DCIM folder stay whole.
+pub fn below_dcim(rel: &Path) -> PathBuf {
+    let parts: Vec<_> = rel
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    let after = parts
+        .iter()
+        .rposition(|c| c.as_os_str() == "DCIM")
+        .map_or(0, |i| i + 1);
+    parts[after..].iter().collect()
 }
 
 /// Live Photos are a still plus a short .MOV with the same stem in the same folder.
@@ -195,41 +286,15 @@ fn show(cmd: &Command) -> String {
     s
 }
 
-/// Copy every photo/video off an unlocked, trusted iPhone/iPad via PTP. Repeat runs are incremental.
-pub fn pull_from_device(staging: &Path, dry_run: bool) -> Result<PathBuf> {
-    if !which("gphoto2") {
-        bail!("gphoto2 not found; install it (brew install gphoto2 / sudo apt install gphoto2)");
-    }
-    if detect_devices().is_empty() {
-        bail!("no iPhone/iPad detected: connect by USB, unlock it and tap 'Trust'");
-    }
-    std::fs::create_dir_all(staging)?;
-    let mut cmd = Command::new("gphoto2");
-    cmd.args(["--get-all-files", "--skip-existing", "--filename"])
-        .arg(staging.join("%f.%C"));
-    if dry_run {
-        println!("would run: {}", show(&cmd));
-        return Ok(staging.into());
-    }
-    if cfg!(target_os = "macos") {
-        // macOS's ptpcamerad holds the device; it restarts on its own later.
-        let _ = Command::new("killall").arg("ptpcamerad").output();
-    }
-    if !cmd.status().context("running gphoto2")?.success() {
-        bail!("gphoto2 import failed; keep the device unlocked and retry");
-    }
-    Ok(staging.into())
-}
-
-/// How `device` reaches an iPhone/iPad.
+/// How `device` reaches a phone or camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum Via {
     /// ifuse when it is installed and sees a device, else gphoto2
     #[default]
     Auto,
-    /// PTP camera import (photos and videos in the camera roll)
+    /// Camera import over USB (PTP/MTP): iPhone, iPad, Android and cameras
     Gphoto2,
-    /// Mount the device as a folder with libimobiledevice's ifuse
+    /// Mount an iPhone/iPad as a folder with libimobiledevice's ifuse
     Ifuse,
 }
 
@@ -260,22 +325,24 @@ pub fn resolve_via(via: Via) -> Via {
     }
 }
 
-/// Copy media from a mounted iPhone/iPad (its DCIM folder, or `mount` itself when there is none)
-/// into `staging`, keeping the `100APPLE/...` layout. Files already staged at the same size are
-/// skipped. Returns (copied, skipped). The mount is only read.
-pub fn copy_dcim(mount: &Path, staging: &Path) -> Result<(usize, usize)> {
-    let dcim = mount.join("DCIM");
-    let root = if dcim.is_dir() {
-        dcim
-    } else {
-        mount.to_path_buf()
-    };
+/// Copy media from a mounted phone or a card into `staging`, keeping the `100APPLE/...` layout.
+/// Files already staged at the same size are skipped, and so are files last changed before `since`
+/// (a Unix time). Returns (copied, skipped). The mount is only read.
+pub fn copy_dcim(mount: &Path, staging: &Path, since: Option<i64>) -> Result<(usize, usize)> {
     let (mut copied, mut skipped) = (0, 0);
     let mut todo = vec![];
     let mut needed = 0;
-    for src in scan_folder(&root) {
-        let dst = staging.join(src.strip_prefix(&root)?);
+    let mut taken = HashSet::new();
+    for src in scan_card(mount) {
+        let rel = src.strip_prefix(mount)?;
         let meta = std::fs::metadata(&src)?;
+        if since.is_some_and(|s| unix_time(&meta).is_some_and(|t| t < s)) {
+            continue;
+        }
+        let mut dst = staging.join(below_dcim(rel));
+        if !taken.insert(dst.clone()) {
+            dst = staging.join(rel); // the same name on the phone and on its memory card
+        }
         if std::fs::metadata(&dst).is_ok_and(|d| d.len() == meta.len()) {
             skipped += 1;
             continue;
@@ -302,6 +369,13 @@ pub fn copy_dcim(mount: &Path, staging: &Path) -> Result<(usize, usize)> {
     Ok((copied, skipped))
 }
 
+/// When a file was last changed, as a Unix time.
+pub fn unix_time(meta: &std::fs::Metadata) -> Option<i64> {
+    let t = meta.modified().ok()?;
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_secs()).ok()
+}
+
 pub(crate) fn unmount(mnt: &Path) {
     let status = if cfg!(target_os = "linux") && which("fusermount") {
         Command::new("fusermount").arg("-u").arg(mnt).status()
@@ -320,7 +394,13 @@ pub(crate) fn unmount(mnt: &Path) {
 
 /// Copy the camera roll off an unlocked, trusted iPhone/iPad mounted with ifuse, then unmount.
 /// With `mount`, read an already-mounted folder and leave it mounted.
-pub fn pull_via_ifuse(staging: &Path, mount: Option<&Path>, dry_run: bool) -> Result<PathBuf> {
+/// A dry run copies nothing and returns what would happen.
+pub fn pull_via_ifuse(
+    staging: &Path,
+    mount: Option<&Path>,
+    since: Option<i64>,
+    dry_run: bool,
+) -> Result<Option<String>> {
     let report = |(copied, skipped): (usize, usize)| {
         eprintln!("staged {copied} new file(s) from the device ({skipped} already staged)");
     };
@@ -329,16 +409,15 @@ pub fn pull_via_ifuse(staging: &Path, mount: Option<&Path>, dry_run: bool) -> Re
             bail!("mount point not found: {}", m.display());
         }
         if dry_run {
-            println!(
+            return Ok(Some(format!(
                 "would copy media from {} to {}",
                 m.display(),
                 staging.display()
-            );
-            return Ok(staging.into());
+            )));
         }
         std::fs::create_dir_all(staging)?;
-        report(copy_dcim(m, staging)?);
-        return Ok(staging.into());
+        report(copy_dcim(m, staging, since)?);
+        return Ok(None);
     }
     if !which("ifuse") {
         bail!(
@@ -353,13 +432,12 @@ pub fn pull_via_ifuse(staging: &Path, mount: Option<&Path>, dry_run: bool) -> Re
     let mut cmd = Command::new("ifuse");
     cmd.arg(&mnt);
     if dry_run {
-        println!("would run: {}", show(&cmd));
-        println!(
-            "would copy {}/DCIM to {} and unmount",
+        return Ok(Some(format!(
+            "would run: {}\nwould copy {}/DCIM to {} and unmount",
+            show(&cmd),
             mnt.display(),
             staging.display()
-        );
-        return Ok(staging.into());
+        )));
     }
     std::fs::create_dir_all(&mnt)?;
     std::fs::create_dir_all(staging)?;
@@ -369,10 +447,10 @@ pub fn pull_via_ifuse(staging: &Path, mount: Option<&Path>, dry_run: bool) -> Re
             "ifuse could not mount the device; keep it unlocked and retry (or use --via gphoto2)"
         );
     }
-    let copied = copy_dcim(&mnt, staging);
+    let copied = copy_dcim(&mnt, staging, since);
     unmount(&mnt);
     report(copied?);
-    Ok(staging.into())
+    Ok(None)
 }
 
 pub struct PhotosQuery<'a> {
@@ -382,14 +460,18 @@ pub struct PhotosQuery<'a> {
 }
 
 /// Export originals from Apple Photos with osxphotos, downloading iCloud originals on macOS.
-pub fn export_photos_library(staging: &Path, q: &PhotosQuery, dry_run: bool) -> Result<PathBuf> {
+/// A dry run exports nothing and returns what would happen.
+pub fn export_photos_library(
+    staging: &Path,
+    q: &PhotosQuery,
+    dry_run: bool,
+) -> Result<Option<String>> {
     if !cfg!(target_os = "macos") && q.library.is_none() {
         bail!("Photos export needs macOS (or --library pointing at a copied .photoslibrary)");
     }
     if !which("osxphotos") {
         bail!("osxphotos not found; install it with: pipx install osxphotos (or brew install osxphotos)");
     }
-    std::fs::create_dir_all(staging)?;
     let mut cmd = Command::new("osxphotos");
     cmd.arg("export")
         .arg(staging)
@@ -407,13 +489,15 @@ pub fn export_photos_library(staging: &Path, q: &PhotosQuery, dry_run: bool) -> 
         cmd.args(["--from-date", since]);
     }
     if dry_run {
-        println!("would run: {}", show(&cmd));
-        return Ok(staging.into());
+        return Ok(Some(format!("would run: {}", show(&cmd))));
     }
+    std::fs::create_dir_all(staging)?;
+    // stdout belongs to FrameFerry's own output, which may be a JSON report
+    cmd.stdout(std::io::stderr());
     if !cmd.status().context("running osxphotos")?.success() {
         bail!("osxphotos export failed");
     }
-    Ok(staging.into())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -503,16 +587,16 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, body).unwrap();
         }
-        assert_eq!(copy_dcim(&mnt, &staging).unwrap(), (3, 0));
+        assert_eq!(copy_dcim(&mnt, &staging, None).unwrap(), (3, 0));
         assert_eq!(
             std::fs::read_to_string(staging.join("101APPLE/IMG_0002.MOV")).unwrap(),
             "ccc"
         );
         assert!(!staging.join("100APPLE/IMG_0001.AAE").exists());
-        assert_eq!(copy_dcim(&mnt, &staging).unwrap(), (0, 3));
+        assert_eq!(copy_dcim(&mnt, &staging, None).unwrap(), (0, 3));
         // a changed (here: grown) file is copied again
         std::fs::write(mnt.join("DCIM/100APPLE/IMG_0001.MOV"), "bbbb").unwrap();
-        assert_eq!(copy_dcim(&mnt, &staging).unwrap(), (1, 2));
+        assert_eq!(copy_dcim(&mnt, &staging, None).unwrap(), (1, 2));
         assert_eq!(
             std::fs::read_dir(mnt.join("DCIM/100APPLE"))
                 .unwrap()
@@ -520,5 +604,77 @@ mod tests {
             3
         );
         assert_eq!(resolve_via(Via::Gphoto2), Via::Gphoto2);
+    }
+
+    fn touch(root: &Path, files: &[&str]) {
+        for f in files {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, f).unwrap();
+        }
+    }
+
+    #[test]
+    fn camera_formats() {
+        use MediaKind::*;
+        assert_eq!(sniff(b"\0\0\0\x18ftypcrx \0\0"), Some(Photo));
+        assert_eq!(sniff(b"FUJIFILMCCD-RAW 0201"), Some(Photo));
+        assert_eq!(sniff(&[0x1A, 0x45, 0xDF, 0xA3, 1]), Some(Video));
+        for f in ["a.CR3", "a.nef", "a.ARW", "a.HIF"] {
+            assert_eq!(media_kind(Path::new(f)), Some(Photo), "{f}");
+        }
+        for f in ["a.MTS", "a.m2ts", "a.webm", "a.MXF"] {
+            assert_eq!(media_kind(Path::new(f)), Some(Video), "{f}");
+        }
+        for f in ["GX010001.THM", "GL010001.LRV", "a.txt"] {
+            assert_eq!(media_kind(Path::new(f)), None, "{f}");
+        }
+    }
+
+    #[test]
+    fn card_layouts() {
+        let d = tempfile::tempdir().unwrap();
+        let sony = d.path().join("sony");
+        touch(
+            &sony,
+            &[
+                "DCIM/100MSDCF/DSC00001.ARW",
+                "PRIVATE/M4ROOT/CLIP/C0001.MP4",
+                "PRIVATE/M4ROOT/SUB/C0001S03.MP4",
+                "PRIVATE/M4ROOT/THMBNL/C0001T01.JPG",
+                "PRIVATE/AVCHD/BDMV/STREAM/00000.MTS",
+                "backup/other.jpg",
+            ],
+        );
+        let found = scan_card(&sony);
+        assert_eq!(names(&found), ["DSC00001.ARW", "00000.MTS", "C0001.MP4"]);
+        // the whole card as an ordinary folder: still without previews and small copies
+        assert_eq!(scan_folder(&sony).len(), 4);
+
+        let android = d.path().join("mtp");
+        touch(
+            &android,
+            &[
+                "Internal storage/DCIM/Camera/PXL_1.mp4",
+                "Internal storage/DCIM/.thumbnails/1.jpg",
+                "Internal storage/Android/media/cover.jpg",
+                "SD card/DCIM/Camera/PXL_1.mp4",
+                "SD card/Android/x",
+            ],
+        );
+        assert_eq!(scan_card(&android).len(), 2);
+        let staging = d.path().join("staging");
+        assert_eq!(copy_dcim(&android, &staging, None).unwrap(), (2, 0));
+        assert!(staging.join("Camera/PXL_1.mp4").exists());
+        assert!(staging.join("SD card/DCIM/Camera/PXL_1.mp4").exists());
+        assert_eq!(copy_dcim(&android, &staging, None).unwrap(), (0, 2));
+        let later = i64::MAX;
+        assert_eq!(copy_dcim(&android, &staging, Some(later)).unwrap(), (0, 0));
+
+        // a folder that merely holds a phone backup is read in full
+        let mixed = d.path().join("mixed");
+        touch(&mixed, &["phone/DCIM/a.jpg", "b.jpg"]);
+        assert!(camera_folders(&mixed).is_empty());
+        assert_eq!(scan_card(&mixed).len(), 2);
     }
 }

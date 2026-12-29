@@ -1,10 +1,12 @@
-//! The "Import from iPhone" view: previews by day, pick some, copy them. All device access happens
+//! The "Import from Device" view: previews by day, pick some, copy them. All device access happens
 //! on one background thread, because gphoto2 can only talk to a phone once at a time.
 
 use crate::theme;
 use chrono::{Local, NaiveDate, TimeZone};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
-use frameferry::device::{live_clips, picked_dest, Device, DeviceItem, Fetched, Imported};
+use frameferry::device::{
+    self, live_clips, picked_dest, Device, DeviceItem, Fetched, Found, Imported,
+};
 use frameferry::disk::human;
 use frameferry::sources::{MediaKind, Via};
 use frameferry::thumbs::SIDE;
@@ -24,7 +26,10 @@ const MAX_TEXTURES: usize = 600;
 const THUMB_BATCH: usize = 12;
 
 enum Msg {
-    Opened(String, Vec<DeviceItem>),
+    /// Memory cards and mounted phones that can be opened instead.
+    Cards(Vec<Found>),
+    /// Name, folder (unless connected by USB) and contents.
+    Opened(String, Option<PathBuf>, Vec<DeviceItem>),
     Failed(String),
     Thumb(usize, Option<ColorImage>),
     Copied(u64),
@@ -65,6 +70,8 @@ struct Entry {
     item: DeviceItem,
     day: Option<NaiveDate>,
     label: String,
+    /// The label for screen readers.
+    name: String,
     new: bool,
     /// The clip of a Live Photo.
     live: bool,
@@ -82,10 +89,15 @@ pub enum Outcome {
 pub struct Browser {
     name: String,
     folder: Option<PathBuf>,
+    cards: Vec<Found>,
     state: State,
     entries: Vec<Entry>,
     selected: HashSet<usize>,
     last_click: Option<usize>,
+    /// The item the arrow keys start from. Tab stops at one item only, not at thousands.
+    cursor: Option<usize>,
+    /// Give this item the keyboard focus once it is on screen.
+    focus: Option<usize>,
     show: Show,
     new_only: bool,
     live_clips: bool,
@@ -102,6 +114,8 @@ fn worker(shared: &Shared, folder: Option<&Path>, tx: &Sender<Msg>, ctx: &egui::
         let _ = tx.send(m);
         ctx.request_repaint();
     };
+    // disks can be slow to answer, so this isn't done where it would hold up the window
+    send(Msg::Cards(device::cards()));
     let opened = match folder {
         Some(f) => Device::open_folder(f),
         None => Device::open(Via::Auto, &shared.quit),
@@ -114,7 +128,8 @@ fn worker(shared: &Shared, folder: Option<&Path>, tx: &Sender<Msg>, ctx: &egui::
         Ok(x) => x,
         Err(e) => return send(Msg::Failed(format!("{e:#}"))),
     };
-    send(Msg::Opened(device.name.clone(), items.clone()));
+    let at = device.folder().map(Path::to_path_buf);
+    send(Msg::Opened(device.name.clone(), at, items.clone()));
     loop {
         let (thumbs, fetch) = {
             let mut w = shared.work.lock().unwrap();
@@ -159,12 +174,15 @@ impl Browser {
             std::thread::spawn(move || worker(&shared, folder.as_deref(), &tx, &ctx))
         };
         Self {
-            name: "iPhone or iPad".into(),
+            name: "Phone or camera".into(),
             folder,
+            cards: vec![],
             state: State::Opening,
             entries: vec![],
             selected: HashSet::new(),
             last_click: None,
+            cursor: None,
+            focus: None,
             show: Show::All,
             new_only: true,
             live_clips: false,
@@ -187,6 +205,11 @@ impl Browser {
         self.thread.take()
     }
 
+    /// Ends the running import.
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+    }
+
     pub fn is_importing(&self) -> bool {
         matches!(self.state, State::Importing { .. })
     }
@@ -195,18 +218,22 @@ impl Browser {
         let mut out = None;
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Opened(name, items) => {
+                Msg::Cards(c) => self.cards = c,
+                Msg::Opened(name, folder, items) => {
                     self.name = name;
+                    self.folder = folder;
                     let live = live_clips(&items);
                     self.entries = items
                         .into_iter()
                         .enumerate()
                         .map(|(i, item)| {
                             let at = item.taken.and_then(|t| Local.timestamp_opt(t, 0).single());
+                            let (label, new) = (label(&item, at), !imported.has(&item));
                             Entry {
                                 day: at.map(|t| t.date_naive()),
-                                label: label(&item, at),
-                                new: !imported.has(&item),
+                                name: spoken(&label, item.kind, new),
+                                label,
+                                new,
                                 live: live.contains(&i),
                                 item,
                             }
@@ -308,7 +335,7 @@ impl Browser {
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new("Open folder…"))
-                    .on_hover_text("A memory card, a mounted iPhone or any other folder")
+                    .on_hover_text("A memory card, a mounted phone or any other folder")
                     .clicked()
                 {
                     if let Some(d) = rfd::FileDialog::new().pick_folder() {
@@ -317,6 +344,28 @@ impl Browser {
                 }
             });
         });
+        // other places to look
+        let here = self.folder.as_deref();
+        let others: Vec<&Found> = self
+            .cards
+            .iter()
+            .filter(|c| c.path.as_deref() != here)
+            .collect();
+        if !others.is_empty() || here.is_some() {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Switch to:").weak());
+                    for c in others {
+                        if ui.button(&c.name).clicked() {
+                            out = Some(Outcome::Open(c.path.clone()));
+                        }
+                    }
+                    if here.is_some() && ui.button("USB phone or camera").clicked() {
+                        out = Some(Outcome::Open(None));
+                    }
+                });
+            });
+        }
         match &self.state {
             State::Opening => {
                 ui.vertical_centered(|ui| {
@@ -354,7 +403,7 @@ impl Browser {
                         .size(18.0)
                         .strong(),
                 );
-                ui.label("A locked iPhone looks empty: unlock it, tap Trust, then click Refresh.");
+                ui.label("A locked phone looks empty: unlock it, then click Refresh. On an iPhone also tap Trust; on Android choose File transfer or PTP.");
             });
             return out;
         }
@@ -374,6 +423,10 @@ impl Browser {
             });
         });
         let visible = self.visible();
+        let all = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+        if !busy && !ctx.text_edit_focused() && ui.input_mut(|i| i.consume_shortcut(&all)) {
+            self.selected.extend(&visible);
+        }
         self.bottom(ui, &visible, out_dir);
         self.grid(ui, &visible, busy);
         out
@@ -385,7 +438,7 @@ impl Browser {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
             .show(ui, |ui| {
                 if !self.note.is_empty() {
-                    ui.label(egui::RichText::new(&self.note).color(theme::RED));
+                    ui.label(egui::RichText::new(&self.note).color(theme::error(ui)));
                 }
                 ui.horizontal(|ui| {
                     if let State::Importing { items, copied } = &self.state {
@@ -489,6 +542,7 @@ impl Browser {
                 y += TILE + GAP;
             }
         }
+        let moved = self.move_cursor(ui, visible, &rows, columns);
         let mut wanted = vec![];
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -496,7 +550,20 @@ impl Browser {
                 ui.set_height(y);
                 ui.set_width(width);
                 let origin = ui.max_rect().min;
+                if let Some(top) = moved {
+                    // with the day's title, and a little room
+                    let at = origin + egui::vec2(0.0, top - HEADER);
+                    let size = egui::vec2(TILE, TILE + 2.0 * HEADER);
+                    ui.scroll_to_rect(egui::Rect::from_min_size(at, size), None);
+                }
                 let first = rows.partition_point(|r| r.0 < view.min.y).saturating_sub(1);
+                // Tab stops at the item used last, or the first one in sight
+                let shown = rows[first..].iter().take_while(|r| r.0 <= view.max.y);
+                let shown: Vec<usize> = shown.filter(|r| !r.1).flat_map(|r| r.2).copied().collect();
+                let stop = self
+                    .cursor
+                    .filter(|c| shown.contains(c))
+                    .or(shown.first().copied());
                 for (top, header, items) in &rows[first..] {
                     if *top > view.max.y {
                         break;
@@ -512,7 +579,7 @@ impl Browser {
                             at + egui::vec2(c as f32 * (TILE + GAP), 0.0),
                             egui::Vec2::splat(TILE),
                         );
-                        if self.tile(ui, rect, *i, visible, busy) {
+                        if self.tile(ui, rect, *i, visible, busy, stop == Some(*i)) {
                             wanted.push(*i);
                         }
                     }
@@ -531,6 +598,59 @@ impl Browser {
             let now = self.frame;
             self.textures.retain(|_, t| t.1 >= limit || t.1 == now);
         }
+    }
+
+    /// Arrow keys, Home, End and Page Up/Down in the grid. Returns where to scroll to.
+    fn move_cursor(
+        &mut self,
+        ui: &egui::Ui,
+        visible: &[usize],
+        rows: &[(f32, bool, &[usize])],
+        columns: usize,
+    ) -> Option<f32> {
+        use egui::Key;
+        let from = self.cursor?;
+        if !ui.memory(|m| m.has_focus(tile_id(ui, from))) {
+            return None;
+        }
+        let keys = [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ];
+        let key = ui.input(|i| keys.into_iter().find(|k| i.key_pressed(*k)))?;
+        let at = visible.iter().position(|v| *v == from)?;
+        let tiles: Vec<_> = rows.iter().filter(|r| !r.1).collect();
+        let row = tiles.iter().position(|r| r.2.contains(&from))?;
+        let col = tiles[row]
+            .2
+            .iter()
+            .position(|i| *i == from)?
+            .min(columns - 1);
+        let page = ((ui.available_height() / (TILE + GAP)) as usize).max(1);
+        let in_row = |r: usize| {
+            let r = tiles[r.min(tiles.len() - 1)].2;
+            r[col.min(r.len() - 1)]
+        };
+        let to = match key {
+            Key::ArrowLeft => visible[at.saturating_sub(1)],
+            Key::ArrowRight => visible[(at + 1).min(visible.len() - 1)],
+            Key::ArrowUp if row > 0 => in_row(row - 1),
+            Key::ArrowDown if row + 1 < tiles.len() => in_row(row + 1),
+            Key::Home => visible[0],
+            Key::End => visible[visible.len() - 1],
+            Key::PageUp => in_row(row.saturating_sub(page)),
+            Key::PageDown => in_row(row + page),
+            _ => from,
+        };
+        self.cursor = Some(to);
+        self.focus = Some(to);
+        tiles.iter().find(|r| r.2.contains(&to)).map(|r| r.0)
     }
 
     fn day_header(&mut self, ui: &mut egui::Ui, rect: egui::Rect, items: &[usize], busy: bool) {
@@ -570,18 +690,34 @@ impl Browser {
         i: usize,
         visible: &[usize],
         busy: bool,
+        tab_stop: bool,
     ) -> bool {
         let e = &self.entries[i];
         let selected = self.selected.contains(&i);
         let sense = if busy {
             egui::Sense::hover()
-        } else {
+        } else if tab_stop || self.focus == Some(i) {
             egui::Sense::click()
+        } else {
+            egui::Sense::CLICK
         };
-        let r = ui.interact(rect, ui.scope_id().with(("tile", i)), sense);
+        let r = ui.interact(rect, tile_id(ui, i), sense);
         r.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::CheckBox, !busy, selected, &e.item.name)
+            egui::WidgetInfo::selected(egui::Role::CheckBox, !busy, selected, &e.name)
         });
+        if self.focus == Some(i) {
+            self.focus = None;
+            r.request_focus();
+        }
+        if r.has_focus() {
+            self.cursor = Some(i);
+            let arrows = egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            };
+            ui.memory_mut(|m| m.set_focus_lock_filter(r.id, arrows));
+        }
         let round = egui::CornerRadius::same(8);
         let p = ui.painter().clone();
         p.rect_filled(rect, round, ui.visuals().widgets.inactive.weak_bg_fill);
@@ -624,10 +760,13 @@ impl Browser {
                 .to_vec();
             p.line(tick, egui::Stroke::new(2.0, Color32::WHITE));
         }
-        if selected || r.hovered() || r.has_focus() {
-            let w = if selected || r.has_focus() { 3.0 } else { 1.5 };
-            let s = egui::Stroke::new(w, theme::ACCENT);
+        if selected || r.hovered() {
+            let s = egui::Stroke::new(if selected { 3.0 } else { 1.5 }, theme::ACCENT);
             p.rect_stroke(rect, round, s, egui::StrokeKind::Inside);
+        }
+        if r.has_focus() {
+            let ring = ui.visuals().widgets.active.bg_stroke;
+            p.rect_stroke(rect, round, ring, egui::StrokeKind::Outside);
         }
         if r.clicked() {
             let place = |i| visible.iter().position(|v| *v == i);
@@ -642,10 +781,29 @@ impl Browser {
                 }
             }
             self.last_click = Some(i);
+            self.cursor = Some(i);
         }
         r.on_hover_text(&self.entries[i].label);
         !known
     }
+}
+
+fn tile_id(ui: &egui::Ui, i: usize) -> egui::Id {
+    ui.ctx().viewport_id().0.with(("device tile", i))
+}
+
+/// `IMG_0001.MOV, video, 3 Dec 2026, 14:05, 12.0 MB, imported before`
+fn spoken(label: &str, kind: MediaKind, new: bool) -> String {
+    let kind = match kind {
+        MediaKind::Photo => "photo",
+        MediaKind::Video => "video",
+    };
+    let mut lines: Vec<&str> = label.lines().collect();
+    lines.insert(1, kind);
+    if !new {
+        lines.push("imported before");
+    }
+    lines.join(", ")
 }
 
 fn label(item: &DeviceItem, at: Option<chrono::DateTime<Local>>) -> String {

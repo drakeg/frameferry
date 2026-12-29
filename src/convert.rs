@@ -5,7 +5,7 @@ use crate::edit::{Join, Template, Trim, Values};
 use crate::encoder::Encoder;
 use crate::presets::{Frame, Preset};
 use crate::probe::{probe, Rate, VideoInfo};
-use crate::sources::{ext_of, media_kind, which, MediaKind};
+use crate::sources::{ext_of, is_heic, is_raw, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -18,8 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// RAW and animations go through untouched.
-const COPY_IMAGE_EXTS: &[&str] = &["dng", "gif"];
 const TONEMAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
                        tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
 /// Fallback for ffmpeg builds without zscale (e.g. Homebrew ffmpeg 8+): swscale's own color management.
@@ -187,6 +185,10 @@ pub struct FileResult {
     pub seconds: f64,
 }
 
+/// Version of every JSON document FrameFerry prints. Goes up only when a field is removed, renamed
+/// or changes its meaning (docs/cli.md); new fields don't change it.
+pub const JSON_SCHEMA: u32 = 1;
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub done: Vec<PathBuf>,
@@ -229,6 +231,7 @@ impl Report {
             })
             .collect();
         serde_json::json!({
+            "schema": JSON_SCHEMA,
             "frameferry": env!("CARGO_PKG_VERSION"),
             "preset": opts.preset.name,
             "out": opts.out_dir.to_string_lossy(),
@@ -290,7 +293,8 @@ pub fn target(src: &Path, preset: &Preset) -> Result<(String, Kind)> {
     }
     match preset.image_ext {
         None => Ok((original, Kind::Copy)),
-        Some(_) if COPY_IMAGE_EXTS.contains(&ext.as_str()) => Ok((original, Kind::Copy)),
+        // RAW and animations go through untouched
+        Some(_) if is_raw(src) || ext == "gif" => Ok((original, Kind::Copy)),
         Some(t) => {
             let same = match t {
                 ".jpg" => matches!(ext.as_str(), "jpg" | "jpeg"),
@@ -587,7 +591,7 @@ pub fn video_command(
     let hdr = info.hdr && opts.keep_hdr;
     let hw = usable(encoder, p, hdr);
     let (fps, stretch) = output_rate(info, opts.slomo, p.max_fps);
-    let mut filters: Vec<String> = vec![];
+    let mut filters = info.cleanup();
     if info.hdr && !opts.keep_hdr {
         filters.push(tonemap_filter().into());
     }
@@ -615,9 +619,12 @@ fn cut_command(src: &Path, tmp: &Path, opts: &Options) -> Command {
     let mut cmd = ffmpeg_tracked();
     add_input(&mut cmd, src, opts);
     cmd.args(["-map", "0:v", "-map", "0:a?", "-c", "copy"])
-        .args(["-map_metadata", "0", "-movflags", "use_metadata_tags"])
-        .args(["-strict", "unofficial"]) // keeps the Dolby Vision record
-        .arg(tmp);
+        .args(["-map_metadata", "0", "-strict", "unofficial"]); // keeps the Dolby Vision record
+                                                                // only these containers know the option; ffmpeg refuses it for camcorder and WebM files
+    if matches!(ext_of(tmp).as_str(), "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
+        cmd.args(["-movflags", "use_metadata_tags"]);
+    }
+    cmd.arg(tmp);
     cmd
 }
 
@@ -677,8 +684,9 @@ pub fn join_command(
             String::new()
         };
         let fmt = p.pix_fmt.unwrap_or("yuv420p");
+        let clean: String = info.cleanup().iter().map(|f| format!("{f},")).collect();
         graph += &format!(
-            "[{n}:{}]setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
+            "[{n}:{}]{clean}setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
             info.index
         );
         order += &format!("[v{n}]");
@@ -727,7 +735,7 @@ pub fn proxy_path(master: &Path) -> PathBuf {
 
 /// Small H.264 file with the same timing as `master`, with frequent keyframes for smooth scrubbing.
 pub fn proxy_command(master: &Path, tmp: &Path, info: &VideoInfo) -> Command {
-    let mut filters = vec![];
+    let mut filters = info.cleanup();
     if info.hdr {
         filters.push(tonemap_filter().to_string());
     }
@@ -768,7 +776,7 @@ pub fn dolby_vision_note(info: &VideoInfo, keep_hdr: bool) -> String {
 
 /// Pick the best still converter: `sips` on macOS, `heif-convert` for HEIC on Linux, else ffmpeg.
 pub fn image_command(src: &Path, tmp: &Path, target_ext: &str) -> Command {
-    let heic = matches!(ext_of(src).as_str(), "heic" | "heif");
+    let heic = is_heic(src);
     if cfg!(target_os = "macos") && which("sips") {
         let fmt = match target_ext {
             ".jpg" => "jpeg",

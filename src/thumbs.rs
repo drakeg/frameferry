@@ -2,7 +2,7 @@
 
 use crate::convert::tonemap_filter;
 use crate::probe::{probe, VideoInfo};
-use crate::sources::{ext_of, which, MediaKind};
+use crate::sources::{is_heic, is_raw, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -47,7 +47,6 @@ pub fn thumbnail(path: &Path, kind: MediaKind) -> Result<Vec<u8>> {
     }
     // HEIC and RAW need the system decoder
     let tmp = Temp::new();
-    let heic = matches!(ext_of(path).as_str(), "heic" | "heif");
     let decoded = if cfg!(target_os = "macos") && which("sips") {
         quiet(
             Command::new("sips")
@@ -56,17 +55,36 @@ pub fn thumbnail(path: &Path, kind: MediaKind) -> Result<Vec<u8>> {
                 .arg("--out")
                 .arg(&tmp.0),
         )
-    } else if heic && which("heif-convert") {
+    } else if is_heic(path) && which("heif-convert") {
         quiet(Command::new("heif-convert").arg(path).arg(&tmp.0))
     } else {
         false
     };
-    if decoded && tmp.0.exists() {
+    if (decoded && tmp.0.exists()) || (is_raw(path) && embedded_jpeg(path, &tmp.0)) {
         if let Ok(px) = grab(&tmp.0, 0.0, None, "") {
             return Ok(px);
         }
     }
     grab(path, 0.0, None, "")
+}
+
+/// Write the finished JPEG that cameras store inside their RAW files to `to`.
+fn embedded_jpeg(path: &Path, to: &Path) -> bool {
+    if !which("exiftool") {
+        return false;
+    }
+    let tags = ["-PreviewImage", "-JpgFromRaw", "-ThumbnailImage"];
+    tags.iter().any(|tag| {
+        let out = Command::new("exiftool")
+            .args(["-b", tag])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        out.is_ok_and(|o| {
+            o.stdout.starts_with(&[0xFF, 0xD8]) && std::fs::write(to, o.stdout).is_ok()
+        })
+    })
 }
 
 /// A preview from a small JPEG, such as the ones a phone keeps for its photos and videos.

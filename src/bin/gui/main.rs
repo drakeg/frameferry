@@ -1,6 +1,8 @@
 //! FrameFerry desktop app: drop photos/videos (from Photos, Finder or a file manager) or pick them,
 //! then convert each one to the right editor-friendly format.
 
+#[cfg(test)]
+mod access_tests;
 mod browser;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -23,10 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
-const PICK_EXTS: &[&str] = &[
-    "heic", "heif", "jpg", "jpeg", "png", "dng", "tif", "tiff", "gif", "webp", "mov", "mp4", "m4v",
-    "3gp", "avi", "HEIC", "HEIF", "JPG", "JPEG", "PNG", "DNG", "MOV", "MP4", "M4V",
-];
+/// File dialogs on Linux tell upper and lower case apart.
+fn pick_exts() -> Vec<String> {
+    let all = [sources::IMAGE_EXTS, sources::RAW_EXTS, sources::VIDEO_EXTS].concat();
+    let upper = all.iter().map(|e| e.to_uppercase());
+    all.iter().map(ToString::to_string).chain(upper).collect()
+}
 
 struct Item {
     path: PathBuf,
@@ -43,6 +47,10 @@ impl Item {
     fn is_video(&self) -> bool {
         self.kind == Some(MediaKind::Video)
     }
+
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        self.path.file_name().unwrap_or_default().to_string_lossy()
+    }
 }
 
 /// What a row's menu asked for.
@@ -50,8 +58,8 @@ enum RowAction {
     Remove(usize),
     Trim(usize),
     Join(usize, bool),
-    /// Swap this row with the one below.
-    Swap(usize),
+    /// Swap this row with the one below. The second number is where the moved item ends up.
+    Swap(usize, usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -97,6 +105,11 @@ struct App {
     /// Device threads that were told to stop.
     closing: Vec<std::thread::JoinHandle<()>>,
     trim: Option<trim::TrimWindow>,
+    show_shortcuts: bool,
+    /// Where the settings are kept.
+    store: Option<PathBuf>,
+    /// Give this row the keyboard focus: its own control disappeared or moved.
+    focus_row: Option<usize>,
 }
 
 fn default_out_dir() -> PathBuf {
@@ -115,11 +128,16 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(target_os = "macos")]
         macos::install(cc);
-        theme::apply(&cc.egui_ctx);
         // originals exported from Photos in earlier sessions
         std::thread::spawn(frameferry::photos::remove_stale_exports);
-        let s = settings::default_path()
-            .map(|p| Settings::load(&p))
+        Self::with_settings(&cc.egui_ctx, settings::default_path())
+    }
+
+    fn with_settings(ctx: &egui::Context, store: Option<PathBuf>) -> Self {
+        theme::apply(ctx);
+        let s = store
+            .as_ref()
+            .map(|p| Settings::load(p))
             .unwrap_or_default();
         let out_dir = s.out_dir.clone().unwrap_or_else(default_out_dir);
         {
@@ -127,7 +145,7 @@ impl App {
             let dir = out_dir.clone();
             std::thread::spawn(move || device::remove_stale_picks(&dir));
         }
-        let imported = settings::default_path().map(|p| p.with_file_name("imported.json"));
+        let imported = store.as_ref().map(|p| p.with_file_name("imported.json"));
         Self {
             items: vec![],
             preset: PRESETS.iter().position(|p| p.name == s.preset).unwrap_or(0),
@@ -147,9 +165,12 @@ impl App {
             browser: None,
             closing: vec![],
             trim: None,
+            show_shortcuts: false,
+            store,
+            focus_row: None,
             cancel: Arc::default(),
             saved: s,
-            thumbs: thumbs::Thumbs::new(&cc.egui_ctx),
+            thumbs: thumbs::Thumbs::new(ctx),
             low_space: None,
         }
     }
@@ -172,8 +193,8 @@ impl App {
             },
         };
         if now != self.saved {
-            if let Some(p) = settings::default_path() {
-                if let Err(e) = now.save(&p) {
+            if let Some(p) = &self.store {
+                if let Err(e) = now.save(p) {
                     self.message = format!("Couldn't save settings: {e}");
                 }
             }
@@ -333,6 +354,7 @@ impl App {
                 self.requeue(i);
                 self.thumbs.forget(&self.items[i].path);
                 let gone = self.items.remove(i);
+                self.focus_row = Some(i);
                 // the next clip takes the place of a removed first one
                 if let Some(next) = self.items.get_mut(i).filter(|_| !gone.joined) {
                     next.joined = false;
@@ -349,8 +371,10 @@ impl App {
                 self.requeue(i);
                 self.items[i].joined = on;
                 self.requeue(i);
+                self.focus_row = Some(i);
             }
-            RowAction::Swap(i) => {
+            RowAction::Swap(i, moved) => {
+                self.focus_row = Some(moved);
                 self.requeue(i);
                 self.requeue(i + 1);
                 self.items.swap(i, i + 1);
@@ -607,6 +631,12 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(root);
+    }
+}
+
+impl App {
+    fn draw(&mut self, root: &mut egui::Ui) {
         let ctx = &root.ctx().clone();
         self.poll();
         self.poll_photos();
@@ -646,7 +676,11 @@ impl eframe::App for App {
         let mut act: Option<Action> = None;
         #[cfg(target_os = "macos")]
         for a in macos::take_menu_actions() {
-            act = Action::from_tag(a).or(act);
+            // ⌘⌫ deletes text while the file name is being typed
+            let a = Action::from_tag(a);
+            if a != Some(Action::Clear) || !ctx.text_edit_focused() {
+                act = a.or(act);
+            }
         }
         if !cfg!(target_os = "macos") {
             act = act.or_else(|| shortcut_action(ctx));
@@ -677,11 +711,12 @@ impl eframe::App for App {
                         ui.menu_button("File", |ui| {
                             for (a, label) in [
                                 (Action::AddFiles, "Add Files…  Ctrl+O"),
-                                (Action::Browse, "Import from iPhone…  Ctrl+I"),
-                                (Action::ChooseOut, "Choose Output Folder…"),
+                                (Action::Browse, "Import from Device…  Ctrl+I"),
+                                (Action::ChooseOut, "Choose Output Folder…  Ctrl+Alt+O"),
                                 (Action::RevealOut, "Show Output Folder  Ctrl+Shift+O"),
                                 (Action::Convert, "Convert  Ctrl+Enter"),
-                                (Action::Clear, "Clear List"),
+                                (Action::Stop, "Stop  Ctrl+."),
+                                (Action::Clear, "Clear List  Ctrl+Shift+Backspace"),
                             ] {
                                 if ui.button(label).clicked() {
                                     act = Some(a);
@@ -696,6 +731,7 @@ impl eframe::App for App {
                         ui.menu_button("Help", |ui| {
                             for (a, label) in [
                                 (Action::Help, "FrameFerry Help"),
+                                (Action::Shortcuts, "Keyboard Shortcuts  Ctrl+/"),
                                 (Action::Issues, "Report an Issue…"),
                                 (Action::About, "About FrameFerry"),
                             ] {
@@ -714,7 +750,7 @@ impl eframe::App for App {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("FrameFerry").size(19.0).strong());
                         ui.label(
-                            egui::RichText::new("Photos & iPhone media, ready for your editor")
+                            egui::RichText::new("Phone and camera media, ready for your editor")
                                 .small()
                                 .weak(),
                         );
@@ -740,9 +776,9 @@ impl eframe::App for App {
                         if ui
                             .add_enabled(
                                 !busy && self.browser.is_none(),
-                                egui::Button::new("Import from iPhone…"),
+                                egui::Button::new("Import from Device…"),
                             )
-                            .on_hover_text("Choose photos and videos on an iPhone or iPad connected by USB")
+                            .on_hover_text("Choose photos and videos on a phone, a camera or a memory card")
                             .clicked()
                         {
                             act = Some(Action::Browse);
@@ -767,6 +803,12 @@ impl eframe::App for App {
             )
             .show(root, |ui| {
                 ui.horizontal(|ui| {
+                    let message = ui.label(egui::RichText::new(&self.message).weak());
+                    ctx.accesskit_node_builder(message.id, |n| {
+                        n.set_role(egui::accesskit::Role::Status);
+                        n.set_live(egui::accesskit::Live::Polite);
+                        n.set_label(self.message.as_str());
+                    });
                     if let Some((_, n, total)) = &self.running {
                         let working: f32 = self
                             .items
@@ -785,7 +827,6 @@ impl eframe::App for App {
                     } else if !self.photos_jobs.is_empty() {
                         ui.spinner();
                     }
-                    ui.label(egui::RichText::new(&self.message).weak());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let todo = self.todo().len();
                         let label = if self.running.is_some() {
@@ -831,7 +872,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     theme::card(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        theme::section_title(ui, "Output format");
+                        let title = theme::section_title(ui, "Output format");
                         ui.add_enabled_ui(!busy, |ui| {
                             egui::ComboBox::from_id_salt("preset")
                                 .width(ui.available_width())
@@ -841,7 +882,9 @@ impl eframe::App for App {
                                         ui.selectable_value(&mut self.preset, i, p.name)
                                             .on_hover_text(p.summary);
                                     }
-                                });
+                                })
+                                .response
+                                .labelled_by(title.id);
                         });
                         ui.label(
                             egui::RichText::new(PRESETS[self.preset].summary)
@@ -879,13 +922,14 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     theme::card(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        theme::section_title(ui, "File names");
+                        let title = theme::section_title(ui, "File names");
                         ui.add_enabled(
                             !busy,
                             egui::TextEdit::singleline(&mut self.names)
                                 .hint_text("Same as the original")
                                 .desired_width(f32::INFINITY),
-                        );
+                        )
+                        .labelled_by(title.id);
                         match self.template() {
                             Ok(Some(t)) => {
                                 let e = format!("For example: {}", self.name_example(&t));
@@ -893,7 +937,7 @@ impl eframe::App for App {
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                ui.label(egui::RichText::new(e).small().color(theme::RED));
+                                ui.label(egui::RichText::new(e).small().color(theme::error(ui)));
                             }
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -907,6 +951,7 @@ impl eframe::App for App {
                                 if ui
                                     .add_enabled(!busy, egui::Button::new(token).small())
                                     .on_hover_text(what)
+                                    .accessible_name(format!("Insert {token}: {what}"))
                                     .clicked()
                                 {
                                     self.names += token;
@@ -927,7 +972,7 @@ impl eframe::App for App {
                                 .on_hover_text("Faster H.264 when this computer supports it; files can be a little larger");
                             ui.checkbox(&mut self.verify, "Verify copies")
                                 .on_hover_text("Compares files that are copied unchanged with their originals, byte for byte (SHA-256). Takes a little longer");
-                            ui.label(egui::RichText::new("Slo-mo clips").small().weak());
+                            let title = ui.label(egui::RichText::new("Slo-mo clips").small().weak());
                             egui::ComboBox::from_id_salt("slomo")
                                 .width(ui.available_width())
                                 .selected_text(slomo_label(self.slomo))
@@ -935,7 +980,9 @@ impl eframe::App for App {
                                     for s in [SlowMo::Keep, SlowMo::Slow, SlowMo::Realtime] {
                                         ui.selectable_value(&mut self.slomo, s, slomo_label(s));
                                     }
-                                });
+                                })
+                                .response
+                                .labelled_by(title.id);
                         });
                     });
                 });
@@ -1017,9 +1064,9 @@ impl eframe::App for App {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 let w = if cfg!(target_os = "macos") {
-                                    405.0
+                                    410.0
                                 } else {
-                                    264.0
+                                    269.0
                                 };
                                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                                 if ui
@@ -1029,7 +1076,7 @@ impl eframe::App for App {
                                     act = Some(Action::AddFiles);
                                 }
                                 if ui
-                                    .add_enabled(!busy, egui::Button::new("Import from iPhone…"))
+                                    .add_enabled(!busy, egui::Button::new("Import from Device…"))
                                     .clicked()
                                 {
                                     act = Some(Action::Browse);
@@ -1049,6 +1096,7 @@ impl eframe::App for App {
                         return;
                     }
                     let mut row = None;
+                    let focus = self.focus_row.take().map(|i| i.min(self.items.len() - 1));
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -1083,22 +1131,21 @@ impl eframe::App for App {
                                                 ui.add_space(5.0);
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(
-                                                            item.path
-                                                                .file_name()
-                                                                .unwrap_or_default()
-                                                                .to_string_lossy(),
-                                                        )
-                                                        .strong(),
+                                                        egui::RichText::new(item.name()).strong(),
                                                     )
                                                     .truncate(),
                                                 )
                                                 .on_hover_text(item.path.display().to_string());
-                                                ui.label(
-                                                    egui::RichText::new(self.target_label(item))
-                                                        .small()
-                                                        .weak(),
-                                                );
+                                                // the reason has to be readable without a mouse
+                                                let text = match &item.status {
+                                                    Status::Failed(e) => egui::RichText::new(e)
+                                                        .color(theme::error(ui)),
+                                                    _ => {
+                                                        egui::RichText::new(self.target_label(item))
+                                                            .weak()
+                                                    }
+                                                };
+                                                ui.add(egui::Label::new(text.small()).truncate());
                                             });
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1112,6 +1159,10 @@ impl eframe::App for App {
                                                             .frame(false),
                                                         )
                                                         .on_hover_text("Remove from list")
+                                                        .accessible_name(format!(
+                                                            "Remove {} from the list",
+                                                            item.name()
+                                                        ))
                                                         .clicked()
                                                     {
                                                         row = Some(RowAction::Remove(idx));
@@ -1120,8 +1171,9 @@ impl eframe::App for App {
                                                         let above = idx
                                                             .checked_sub(1)
                                                             .map(|i| &self.items[i]);
+                                                        let f = focus == Some(idx);
                                                         if let Some(a) =
-                                                            row_menu(ui, idx, item, above, next)
+                                                            row_menu(ui, idx, item, above, next, f)
                                                         {
                                                             row = Some(a);
                                                         }
@@ -1146,7 +1198,8 @@ impl eframe::App for App {
                                                             );
                                                         }
                                                         Status::Working(_) => {
-                                                            ui.spinner();
+                                                            ui.spinner()
+                                                                .accessible_name("Converting");
                                                         }
                                                         Status::Queued => {
                                                             theme::pill(
@@ -1156,14 +1209,14 @@ impl eframe::App for App {
                                                             );
                                                         }
                                                         Status::Done(dst) => {
-                                                            let r = theme::pill(
+                                                            let r = theme::pill_button(
                                                                 ui,
                                                                 "Done · Show",
+                                                                &format!(
+                                                                    "Done, show {} in its folder",
+                                                                    item.name()
+                                                                ),
                                                                 theme::GREEN,
-                                                            )
-                                                            .interact(egui::Sense::click())
-                                                            .on_hover_cursor(
-                                                                egui::CursorIcon::PointingHand,
                                                             )
                                                             .on_hover_text(
                                                                 dst.display().to_string(),
@@ -1219,6 +1272,7 @@ impl eframe::App for App {
                 .items
                 .iter()
                 .position(|i| Some(&i.path) == path.as_ref());
+            self.focus_row = at;
             if let (Some(t), Some(i)) = (result, at) {
                 if self.items[i].trim != t {
                     self.items[i].trim = t;
@@ -1227,6 +1281,7 @@ impl eframe::App for App {
             }
         }
         self.about_window(ctx);
+        self.shortcuts_window(ctx);
         self.low_space_window(ctx);
         self.save_settings();
     }
@@ -1245,6 +1300,8 @@ pub enum Action {
     About,
     Quit,
     Browse,
+    Stop,
+    Shortcuts,
 }
 
 impl Action {
@@ -1262,6 +1319,8 @@ impl Action {
             About,
             Quit,
             Browse,
+            Stop,
+            Shortcuts,
         ]
         .into_iter()
         .find(|a| *a as isize == t)
@@ -1272,8 +1331,18 @@ impl Action {
 fn shortcut_action(ctx: &egui::Context) -> Option<Action> {
     use egui::{Key, KeyboardShortcut, Modifiers};
     let cmd = Modifiers::COMMAND;
+    let typing = ctx.text_edit_focused();
     ctx.input_mut(|i| {
-        if i.consume_shortcut(&KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::O)) {
+        let clear = KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::Backspace);
+        if !typing && i.consume_shortcut(&clear) {
+            Some(Action::Clear)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd | Modifiers::ALT, Key::O)) {
+            Some(Action::ChooseOut)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Period)) {
+            Some(Action::Stop)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::Slash)) {
+            Some(Action::Shortcuts)
+        } else if i.consume_shortcut(&KeyboardShortcut::new(cmd | Modifiers::SHIFT, Key::O)) {
             Some(Action::RevealOut)
         } else if i.consume_shortcut(&KeyboardShortcut::new(cmd, Key::O)) {
             Some(Action::AddFiles)
@@ -1299,7 +1368,7 @@ impl App {
             Action::AddFiles if !busy => {
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title("Choose photos or videos")
-                    .add_filter("Photos and videos", PICK_EXTS)
+                    .add_filter("Photos and videos", &pick_exts())
                     .pick_files()
                 {
                     self.add_paths(files);
@@ -1335,6 +1404,14 @@ impl App {
             Action::Help => open_url("https://github.com/drakeg/frameferry#readme"),
             Action::Issues => open_url("https://github.com/drakeg/frameferry/issues/new"),
             Action::About => self.show_about = true,
+            Action::Shortcuts => self.show_shortcuts = true,
+            Action::Stop => {
+                if let Some(b) = self.browser.as_ref().filter(|b| b.is_importing()) {
+                    b.stop();
+                } else if self.running.is_some() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             _ => {}
         }
@@ -1378,7 +1455,11 @@ impl App {
             ));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add(theme::primary("Cancel")).clicked() {
+                let cancel = ui.add(theme::primary("Cancel"));
+                if ui.memory(|m| m.focused().is_none()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
                     choice = Some(false);
                 }
                 if ui.button("Convert anyway").clicked() {
@@ -1401,29 +1482,100 @@ impl App {
         if !self.show_about {
             return;
         }
-        let mut open = true;
-        egui::Window::new("About FrameFerry")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    theme::logo(ui);
-                    ui.label(egui::RichText::new("FrameFerry").size(18.0).strong());
-                    ui.label(
-                        egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                            .weak(),
-                    );
-                    ui.label(env!("CARGO_PKG_DESCRIPTION"));
-                    ui.hyperlink_to(
-                        "github.com/drakeg/frameferry",
-                        "https://github.com/drakeg/frameferry",
-                    );
-                });
+        let mut close = false;
+        let r = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.vertical_centered(|ui| {
+                theme::logo(ui);
+                ui.label(egui::RichText::new("FrameFerry").size(18.0).strong());
+                ui.label(
+                    egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).weak(),
+                );
+                ui.label(env!("CARGO_PKG_DESCRIPTION"));
+                ui.hyperlink_to(
+                    "github.com/drakeg/frameferry",
+                    "https://github.com/drakeg/frameferry",
+                );
+                ui.add_space(6.0);
+                close = close_button(ui);
             });
-        self.show_about = open;
+        });
+        self.show_about = !(close || r.should_close());
     }
+
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts {
+            return;
+        }
+        let mut close = false;
+        let r = egui::Modal::new(egui::Id::unique("shortcuts")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            theme::section_title(ui, "Keyboard shortcuts");
+            egui::Grid::new("shortcut_list")
+                .num_columns(2)
+                .spacing([24.0, 6.0])
+                .show(ui, |ui| {
+                    for (keys, what) in shortcut_list() {
+                        ui.label(egui::RichText::new(keys).strong());
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            close = close_button(ui);
+        });
+        self.show_shortcuts = !(close || r.should_close());
+    }
+}
+
+/// Closes a window; has the keyboard focus when the window opens.
+fn close_button(ui: &mut egui::Ui) -> bool {
+    let r = ui.add(theme::primary("Close"));
+    if ui.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+    r.clicked()
+}
+
+fn shortcut_list() -> Vec<(String, &'static str)> {
+    // spelled out: the app's font has no Mac key symbols
+    let mac = cfg!(target_os = "macos");
+    let cmd = if mac { "Cmd" } else { "Ctrl" };
+    let key = |k: &str| format!("{cmd}+{k}");
+    let mut all = vec![
+        (key("O"), "Add files"),
+        (key("I"), "Import from a phone, camera or card"),
+    ];
+    if mac {
+        all.push(("Shift+Cmd+I".into(), "Add what is selected in Photos"));
+    }
+    let clear = if mac {
+        "Cmd+Delete"
+    } else {
+        "Ctrl+Shift+Backspace"
+    };
+    let choose = if mac { "Option+Cmd+O" } else { "Ctrl+Alt+O" };
+    all.extend([
+        (key(if mac { "Return" } else { "Enter" }), "Convert"),
+        (key("."), "Stop"),
+        (clear.into(), "Clear the list"),
+        (choose.into(), "Choose the output folder"),
+        (format!("Shift+{cmd}+O"), "Show the output folder"),
+        (
+            format!("{cmd} and +, - or 0"),
+            "Larger, smaller, normal size",
+        ),
+        ("Tab, Shift+Tab".into(), "Next or previous control"),
+        ("Space".into(), "Press a button, tick a box"),
+        (
+            "Arrow keys, Home, End".into(),
+            "Move between items on a device",
+        ),
+        ("Shift+Space".into(), "Select everything up to this item"),
+        (key("A"), "Select all items on a device"),
+        ("Esc".into(), "Close a window or menu"),
+    ]);
+    all
 }
 
 /// The "More" menu of a row.
@@ -1433,9 +1585,11 @@ fn row_menu(
     item: &Item,
     above: Option<&Item>,
     below: Option<&Item>,
+    focus: bool,
 ) -> Option<RowAction> {
     let mut act = None;
-    ui.menu_button("More", |ui| {
+    let name = item.name();
+    let r = ui.menu_button("More", |ui| {
         let mut entry = |label: &str, on: bool, a: RowAction| {
             if ui.add_enabled(on, egui::Button::new(label)).clicked() {
                 act = Some(a);
@@ -1453,13 +1607,14 @@ fn row_menu(
             let ok = item.is_video() && above.is_some_and(Item::is_video);
             entry("Join with the video above", ok, RowAction::Join(idx, true));
         }
-        entry(
-            "Move up",
-            above.is_some(),
-            RowAction::Swap(idx.saturating_sub(1)),
-        );
-        entry("Move down", below.is_some(), RowAction::Swap(idx));
+        let up = idx.saturating_sub(1);
+        entry("Move up", above.is_some(), RowAction::Swap(up, up));
+        entry("Move down", below.is_some(), RowAction::Swap(idx, idx + 1));
     });
+    let button = r.response.accessible_name(format!("More for {name}"));
+    if focus {
+        button.request_focus();
+    }
     act
 }
 
