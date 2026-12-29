@@ -43,6 +43,11 @@ pub fn is_video(p: &Path) -> bool {
     VIDEO_EXTS.contains(&ext_of(p).as_str())
 }
 
+/// Camcorder streams (AVCHD, MPEG): ffmpeg can't jump to an exact time in these.
+pub fn is_stream(p: &Path) -> bool {
+    matches!(ext_of(p).as_str(), "mts" | "m2ts" | "mpg" | "mpeg")
+}
+
 /// True for files inside a Photos library bundle (previews/derivatives, never a drag's real source).
 pub fn inside_photos_library(p: &Path) -> bool {
     p.components().any(|c| {

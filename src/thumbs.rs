@@ -43,7 +43,8 @@ pub fn thumbnail(path: &Path, kind: MediaKind) -> Result<Vec<u8>> {
         let at = info.duration.map_or(0.0, |d| (d / 2.0).min(1.0));
         let map = format!("0:{}", info.index);
         let pre = if info.hdr { tonemap_filter() } else { "" };
-        return grab(path, at, Some(&map), pre);
+        // camcorder files can come out empty after a jump
+        return grab(path, at, Some(&map), pre).or_else(|_| grab(path, 0.0, Some(&map), pre));
     }
     // HEIC and RAW need the system decoder
     let tmp = Temp::new();

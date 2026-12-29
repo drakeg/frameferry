@@ -5,7 +5,7 @@ use crate::edit::{Join, Template, Trim, Values};
 use crate::encoder::Encoder;
 use crate::presets::{Frame, Preset};
 use crate::probe::{probe, Rate, VideoInfo};
-use crate::sources::{ext_of, is_heic, is_raw, media_kind, which, MediaKind};
+use crate::sources::{ext_of, is_heic, is_raw, is_stream, media_kind, which, MediaKind};
 use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -537,6 +537,32 @@ fn add_input(cmd: &mut Command, src: &Path, opts: &Options) {
     cmd.arg("-i").arg(src);
 }
 
+/// Filters that trim after decoding, for files that can't be trimmed exactly while reading:
+/// one for the picture, one for the sound.
+fn late_trim(src: &Path, opts: &Options) -> Option<[String; 2]> {
+    let trim = opts.trim(src);
+    if trim.is_empty() || !is_stream(src) {
+        return None;
+    }
+    let end = trim
+        .end
+        .map_or_else(String::new, |e| format!(":end={e:.3}"));
+    let range = format!("start={:.3}{end}", trim.start);
+    Some([
+        format!("trim={range},setpts=PTS-STARTPTS"),
+        format!("atrim={range},asetpts=PTS-STARTPTS"),
+    ])
+}
+
+/// Like `add_input`, for files that are decoded: leaves the trimming to `late_trim` if needed.
+fn add_decoded(cmd: &mut Command, src: &Path, opts: &Options) {
+    if late_trim(src, opts).is_some() {
+        cmd.arg("-i").arg(src);
+    } else {
+        add_input(cmd, src, opts);
+    }
+}
+
 fn ffmpeg_tracked() -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
@@ -592,6 +618,10 @@ pub fn video_command(
     let hw = usable(encoder, p, hdr);
     let (fps, stretch) = output_rate(info, opts.slomo, p.max_fps);
     let mut filters = info.cleanup();
+    let late = late_trim(src, opts);
+    if let Some([picture, _]) = &late {
+        filters.insert(0, picture.clone());
+    }
     if info.hdr && !opts.keep_hdr {
         filters.push(tonemap_filter().into());
     }
@@ -604,10 +634,13 @@ pub fn video_command(
     }
     let mut cmd = ffmpeg_tracked();
     cmd.args(hw.input_args());
-    add_input(&mut cmd, src, opts);
+    add_decoded(&mut cmd, src, opts);
     cmd.args(["-map", &format!("0:{}", info.index)]);
     if stretch.is_none() {
         cmd.args(["-map", "0:a:0?"]);
+        if let Some([_, sound]) = late.filter(|_| info.has_audio) {
+            cmd.args(["-af", &sound]);
+        }
     }
     cmd.args(["-vf", &filters.join(",")]);
     add_output(&mut cmd, tmp, p, fps, hw, hdr, stretch.is_none());
@@ -666,7 +699,9 @@ pub fn join_command(
     cmd.args(hw.input_args());
     let (mut graph, mut order) = (String::new(), String::new());
     for (n, (src, info)) in clips.iter().enumerate() {
-        add_input(&mut cmd, src, opts);
+        add_decoded(&mut cmd, src, opts);
+        let late = late_trim(src, opts).map(|f| f.map(|f| f + ","));
+        let [cut, cut_sound] = late.unwrap_or_default();
         let stretch = rate(info).1.unwrap_or(1.0);
         let (cw, ch) = info.display_size();
         // the same shape, give or take a rounded pixel
@@ -686,14 +721,14 @@ pub fn join_command(
         let fmt = p.pix_fmt.unwrap_or("yuv420p");
         let clean: String = info.cleanup().iter().map(|f| format!("{f},")).collect();
         graph += &format!(
-            "[{n}:{}]{clean}setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
+            "[{n}:{}]{cut}{clean}setpts={stretch:.6}*PTS,fps={fps},{tonemap}{fit},format={fmt}[v{n}];",
             info.index
         );
         order += &format!("[v{n}]");
         if audio {
             let sound = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
             graph += &if has_sound(info) {
-                format!("[{n}:a:0]aresample=48000,{sound}[a{n}];")
+                format!("[{n}:a:0]{cut_sound}aresample=48000,{sound}[a{n}];")
             } else {
                 let seconds = info.duration.unwrap_or(0.1) * stretch;
                 format!("anullsrc=r=48000:cl=stereo,atrim=duration={seconds:.3},{sound}[a{n}];")

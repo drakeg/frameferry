@@ -1516,6 +1516,48 @@ fn camera_card_converts() {
     assert_eq!(v["width"].as_u64(), Some(1920));
 }
 
+#[test]
+fn camcorder_files_are_trimmed_exactly() {
+    if !has_ffmpeg() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("in");
+    std::fs::create_dir(&src).unwrap();
+    let clip = src.join("a.MTS");
+    run_ok(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x240:r=30:d=4",
+            ])
+            .args([
+                "-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264", "-g", "250",
+            ])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "ac3", "-f", "mpegts"])
+            .arg(&clip),
+    );
+    std::fs::copy(&clip, src.join("b.MTS")).unwrap();
+    let trims = ["--trim", "a.MTS=1.3-2.3", "--trim", "b.MTS=3-"];
+    convert_json(&src, &d.path().join("one"), &trims);
+    let one = d.path().join("one/a.mp4");
+    assert_eq!(frames(&one), 30);
+    assert!((seconds(&one) - 1.0).abs() < 0.05, "{}", seconds(&one));
+    assert!(has_audio(&one));
+    assert_eq!(frames(&d.path().join("one/b.mp4")), 30);
+    let join = [&trims[..], &["--join", "both=a.MTS,b.MTS"]].concat();
+    convert_json(&src, &d.path().join("two"), &join);
+    let both = d.path().join("two/both.mp4");
+    assert!((seconds(&both) - 2.0).abs() < 0.1, "{}", seconds(&both));
+    let kind = frameferry::sources::MediaKind::Video;
+    assert!(frameferry::thumbs::thumbnail(&clip, kind).is_ok());
+}
+
 /// Puts `script` on PATH as gphoto2 for this process's children; the tests that use it share one.
 #[cfg(target_os = "linux")]
 fn camera() -> &'static Path {
