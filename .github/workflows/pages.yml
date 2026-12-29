@@ -33,7 +33,7 @@ jobs:
           else
             echo "::notice::Not published. Turn on Settings > Pages > Source: GitHub Actions, then run this workflow again."
           fi
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         if: steps.pages.outputs.on
         with:
           path: site
