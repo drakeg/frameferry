@@ -16,8 +16,8 @@ Which preset to pick and how to bring the files in. The `editor` preset works al
 
 ## Before you start, for every editor
 
-1. On the iPhone, set **Settings → Photos → Transfer to Mac or PC → Keep Originals** (the exact place differs between iOS versions).
-2. In FrameFerry, click **Import from iPhone…**, tick what you want and click **Import**.
+1. Connect the phone or camera by USB, or insert the memory card. On Android, choose *File transfer* or *PTP* in the USB notification. On an iPhone, set **Settings → Photos → Transfer to Mac or PC → Keep Originals** (the exact place differs between iOS versions).
+2. In FrameFerry, click **Import from Device…**, tick what you want and click **Import**.
 3. Optional: **More → Trim…** keeps part of a clip, **More → Join with the video above** makes one file out of several.
 4. Pick the preset and click **Convert**.
 

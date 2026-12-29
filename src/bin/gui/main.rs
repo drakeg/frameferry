@@ -390,13 +390,13 @@ impl App {
         }
     }
 
-    fn open_browser(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
+    fn open_browser(&mut self, ctx: &egui::Context, folder: Option<PathBuf>, usb: bool) {
         self.close_browser();
         // two threads must not use the phone at the same time
         for t in self.closing.drain(..) {
             let _ = t.join();
         }
-        self.browser = Some(browser::Browser::open(ctx, folder));
+        self.browser = Some(browser::Browser::open(ctx, folder, usb));
     }
 
     fn close_browser(&mut self) {
@@ -1248,7 +1248,8 @@ impl App {
 
         match browsed {
             Some(browser::Outcome::Close) => self.close_browser(),
-            Some(browser::Outcome::Open(folder)) => self.open_browser(ctx, folder),
+            Some(browser::Outcome::Open(folder)) => self.open_browser(ctx, folder, false),
+            Some(browser::Outcome::OpenUsb) => self.open_browser(ctx, None, true),
             Some(browser::Outcome::Imported(files, problem)) => {
                 self.close_browser();
                 self.add_paths(files.iter().map(|(p, _)| p.clone()));
@@ -1364,7 +1365,9 @@ impl App {
             || self.trim.is_some()
             || self.browser.as_ref().is_some_and(|b| b.is_importing());
         match a {
-            Action::Browse if !busy && self.browser.is_none() => self.open_browser(ctx, None),
+            Action::Browse if !busy && self.browser.is_none() => {
+                self.open_browser(ctx, None, false)
+            }
             Action::AddFiles if !busy => {
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title("Choose photos or videos")

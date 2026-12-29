@@ -232,7 +232,7 @@ fn load_index(staging: &Path) -> Index {
         .unwrap_or_default()
 }
 
-const NOTHING_FOUND: &str =
+pub const NOTHING_FOUND: &str =
     "No phone, camera or memory card found. Connect it by USB and unlock it. \
      iPhone or iPad: tap Trust. Android: choose File transfer or PTP in the USB notification.";
 

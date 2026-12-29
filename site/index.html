@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrameFerry: phone and camera clips your editor can open</title>
+<meta name="description" content="A free app for macOS and Linux that copies photos and videos from phones, cameras and memory cards and converts them for your video editor.">
+<meta property="og:title" content="FrameFerry">
+<meta property="og:description" content="Phone and camera clips your editor can open. Free, for macOS and Linux.">
+<meta property="og:image" content="https://drakeg.github.io/frameferry/share.jpg">
+<meta property="og:url" content="https://drakeg.github.io/frameferry/">
+<link rel="icon" href="icon.png">
+<style>
+@font-face { font-family: Overpass; src: url(overpass.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+:root {
+  --dusk: #33233f;      /* text, dark bands */
+  --haze: #f3eff5;      /* page */
+  --lake: #2c4a94;      /* links, buttons */
+  --ember: #f2935c;     /* the slider handle, and nothing else */
+  --shore: #675873;     /* quiet text */
+  --line: #d5cbdb;
+  --side: max(1.25rem, calc((100vw - 68rem) / 2));
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--haze); color: var(--dusk); font: 400 1.125rem/1.6 Overpass, system-ui, sans-serif; }
+a { color: var(--lake); text-underline-offset: .18em; }
+:focus-visible { outline: 3px solid var(--lake); outline-offset: 3px; border-radius: 3px; }
+h1, h2 { line-height: 1.08; letter-spacing: -.02em; margin: 0; text-wrap: balance; }
+h1 { font-weight: 800; font-size: clamp(2.5rem, 6.2vw, 4.75rem); max-width: 15ch; }
+h2 { font-weight: 800; font-size: clamp(1.75rem, 3.4vw, 2.5rem); }
+p { max-width: 62ch; margin: 1rem 0 0; }
+code { font: .92em/1.5 ui-monospace, SFMono-Regular, Menlo, "DejaVu Sans Mono", monospace; }
+.skip { position: absolute; left: -99rem; }
+.skip:focus { left: 1rem; top: 1rem; background: #fff; padding: .5rem 1rem; z-index: 5; }
+
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.75rem; padding: 1.25rem var(--side); }
+.top strong { display: flex; align-items: center; gap: .6rem; font-size: 1.25rem; font-weight: 800; margin-right: auto; }
+.intro { padding: clamp(1.5rem, 5vw, 3.5rem) var(--side) clamp(2rem, 4vw, 3rem); }
+.intro p { font-size: 1.3rem; line-height: 1.5; max-width: 46ch; }
+.go { display: inline-block; margin-top: 1.75rem; padding: .8rem 1.5rem .7rem; background: var(--lake); color: #fff; font-weight: 700; text-decoration: none; border-radius: 6px; }
+.go:hover { background: var(--dusk); }
+
+.compare { --at: 50%; position: relative; margin: 0; background: var(--dusk); color: #fff; }
+.pictures { position: relative; overflow: hidden; }
+.pictures img { display: block; width: 100%; height: min(56.25vw, 82vh); object-fit: cover; object-position: 50% 62%; }
+.pictures .fixed { position: absolute; inset: 0; clip-path: inset(0 0 0 var(--at)); }
+.edge { position: absolute; top: 0; bottom: 0; left: var(--at); width: 4px; margin-left: -2px; background: var(--ember); }
+.edge::after { content: ""; position: absolute; top: 50%; left: 50%; width: 3rem; height: 3rem; translate: -50% -50%; border-radius: 50%; border: 4px solid var(--ember); background: var(--dusk) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 7l-5 5 5 5M15 7l5 5-5 5'/%3E%3C/svg%3E") center/62% no-repeat; }
+.compare input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; touch-action: pan-y; }
+.pictures:has(input:focus-visible) .edge::after { outline: 3px solid #fff; outline-offset: 3px; }
+.compare figcaption { display: grid; grid-template-columns: 1fr 1fr; gap: .25rem 2rem; padding: 1.1rem var(--side) 1.4rem; }
+.compare figcaption b { font-weight: 700; }
+.compare figcaption b + b { text-align: right; }
+.compare figcaption span { grid-column: 1 / -1; color: #d9cde0; font-size: 1rem; }
+
+section { padding: clamp(3rem, 7vw, 5.5rem) var(--side) 0; }
+.fixes { margin: 2rem 0 0; border-top: 2px solid var(--dusk); }
+.fixes div { display: grid; grid-template-columns: 19rem 1fr; gap: .25rem 2.5rem; padding: 1.1rem 0 1rem; border-bottom: 1px solid var(--line); }
+.fixes dt { font-weight: 700; }
+.fixes dd { margin: 0; max-width: 60ch; }
+
+.app { display: grid; grid-template-columns: 21rem 1fr; gap: 2.5rem; align-items: center; }
+.app img { width: 100%; height: auto; border-radius: 8px; display: block; }
+ul { padding-left: 1.1rem; margin: 1rem 0 0; }
+li { margin: .35rem 0; }
+
+.systems { display: grid; grid-template-columns: 1fr 1fr; gap: 2.5rem; margin-top: 2rem; }
+.systems h3 { margin: 0; font-size: 1.25rem; }
+ol { padding-left: 1.3rem; margin: .75rem 0 0; }
+.cmd { position: relative; margin: .5rem 0 1rem; }
+pre { margin: 0; padding: .9rem 5rem .9rem 1rem; background: var(--dusk); color: #fff; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd button { position: absolute; top: .55rem; right: .55rem; font: 600 .95rem/1 Overpass, sans-serif; padding: .5rem .7rem .4rem; border: 1px solid #a996b5; border-radius: 4px; background: none; color: #fff; cursor: pointer; }
+.cmd button:focus-visible { outline-color: var(--ember); }
+.cmd button:hover { background: #fff; color: var(--dusk); }
+.script .cmd { max-width: 46rem; }
+footer { margin-top: clamp(3rem, 7vw, 5.5rem); padding: 1.75rem var(--side) 2.25rem; background: var(--dusk); color: #fff; display: flex; flex-wrap: wrap; gap: .5rem 1.75rem; }
+footer a { color: #fff; }
+footer span { margin-right: auto; }
+@media (max-width: 52rem) {
+  .fixes div, .app, .systems { grid-template-columns: minmax(0, 1fr); }
+  .pictures img { height: 78vw; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#install">Skip to install</a>
+<header class="top">
+  <strong><img src="icon.png" alt="" width="36" height="36">FrameFerry</strong>
+  <a href="#install">Install</a>
+  <a href="https://github.com/drakeg/frameferry/blob/main/docs/guides/README.md">Editor guides</a>
+  <a href="https://github.com/drakeg/frameferry">GitHub</a>
+</header>
+<main>
+<div class="intro">
+  <h1>Phone and camera clips your editor can open</h1>
+  <p>FrameFerry copies photos and videos from your phone, camera or memory card and converts them for the editor you use. It is free and runs on macOS and Linux.</p>
+  <a class="go" href="#install">Install FrameFerry</a>
+</div>
+
+<figure class="compare">
+  <div class="pictures">
+    <img src="before.jpg" width="1600" height="900" alt="Campsite by a lake at sunset. The colors are gray and yellowish, and the sunset has lost its orange.">
+    <img class="fixed" src="after.jpg" width="1600" height="900" alt="The same campsite with a deep orange sunset and warm light in the trailer's windows.">
+    <span class="edge"></span>
+    <input type="range" min="0" max="100" value="50" aria-label="Compare the clip before and after FrameFerry" aria-valuetext="50% before, 50% after">
+  </div>
+  <figcaption>
+    <b>In an editor that ignores HDR</b><b>After FrameFerry</b>
+    <span>A drawn test scene, saved as HDR video the way an iPhone does and converted with the default settings.</span>
+  </figcaption>
+</figure>
+
+<section aria-labelledby="fixes">
+  <h2 id="fixes">What it takes care of</h2>
+  <dl class="fixes">
+    <div><dt>Washed-out HDR video</dt><dd>Converted to normal color, so it looks the same in every editor. You can keep the HDR if your project needs it.</dd></div>
+    <div><dt>Sound that drifts out of sync</dt><dd>Phones vary the frame rate while recording. Every clip gets a constant, standard rate.</dd></div>
+    <div><dt>HEIC photos</dt><dd>Turned into JPEG, TIFF or PNG, with date and location kept. RAW photos are copied as they are.</dd></div>
+    <div><dt>Camcorder files (AVCHD)</dt><dd>Interlaced video becomes whole frames, and stretched pixels become square.</dd></div>
+    <div><dt>DaVinci Resolve on Linux</dt><dd>The free version can't open H.264 video. The <code>dnxhr</code> preset writes files it can.</dd></div>
+    <div><dt>Clips for Shorts and Reels</dt><dd>The whole picture in a vertical frame, over a blurred background.</dd></div>
+  </dl>
+</section>
+
+<section class="app" aria-labelledby="pick">
+  <div>
+    <h2 id="pick">Pick what you need, straight from the device</h2>
+    <p>See everything by day, tick single items or whole days, and hide what you imported before.</p>
+    <ul>
+      <li>iPhone, iPad, Android and cameras over USB</li>
+      <li>Memory cards and any other folder</li>
+      <li>On a Mac, items you drag from Photos</li>
+      <li>Usable with the keyboard alone, with every control named for screen readers</li>
+    </ul>
+    <p>Your originals are only read. FrameFerry never changes or replaces them.</p>
+  </div>
+  <img src="device.webp" width="1100" height="760" loading="lazy" alt="The FrameFerry window showing photos and videos on a camera's memory card, grouped by day, with one video selected.">
+</section>
+
+<section id="install" aria-labelledby="get">
+  <h2 id="get">Install</h2>
+  <p>Ready-made downloads come with the first release. Until then, FrameFerry is built from source with <a href="https://rustup.rs">Rust</a>, which takes a few minutes.</p>
+  <div class="systems">
+    <div>
+      <h3>macOS</h3>
+      <ol>
+        <li>Install the tools it uses, with <a href="https://brew.sh">Homebrew</a>:
+          <div class="cmd"><pre><code>brew install ffmpeg exiftool gphoto2</code></pre></div></li>
+        <li>Build FrameFerry:
+          <div class="cmd"><pre><code>cargo install --git https://github.com/drakeg/frameferry</code></pre></div></li>
+        <li>Open the app:
+          <div class="cmd"><pre><code>frameferry-gui</code></pre></div></li>
+      </ol>
+    </div>
+    <div>
+      <h3>Ubuntu and Debian</h3>
+      <ol>
+        <li>Install the tools it uses:
+          <div class="cmd"><pre><code>sudo apt install ffmpeg gphoto2 libimage-exiftool-perl libheif-examples libheif-plugin-libde265 libgtk-3-dev</code></pre></div></li>
+        <li>Build FrameFerry:
+          <div class="cmd"><pre><code>cargo install --git https://github.com/drakeg/frameferry</code></pre></div></li>
+        <li>Open the app:
+          <div class="cmd"><pre><code>frameferry-gui</code></pre></div></li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<section class="script" aria-labelledby="terminal">
+  <h2 id="terminal">Or use it in the terminal</h2>
+  <p>This copies what is new on the connected device and converts it:</p>
+  <div class="cmd"><pre><code>frameferry device -o ~/Videos/trip --layout date</code></pre></div>
+  <p>For scripts, the commands, exit codes and JSON reports are <a href="https://github.com/drakeg/frameferry/blob/main/docs/cli.md">documented and kept stable</a>.</p>
+</section>
+</main>
+<footer>
+  <span>FrameFerry is open source under the MIT license.</span>
+  <a href="https://github.com/drakeg/frameferry">Source code</a>
+  <a href="https://github.com/drakeg/frameferry/issues/new">Report a problem</a>
+</footer>
+<script>
+const range = document.querySelector(".compare input");
+const move = () => {
+  range.closest(".compare").style.setProperty("--at", range.value + "%");
+  range.setAttribute("aria-valuetext", `${range.value}% before, ${100 - range.value}% after`);
+};
+range.addEventListener("input", move);
+move();
+for (const box of document.querySelectorAll(".cmd")) {
+  const button = document.createElement("button");
+  const text = box.querySelector("code").textContent;
+  button.type = "button";
+  button.textContent = "Copy";
+  button.setAttribute("aria-label", "Copy: " + text);
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+    } catch {
+      getSelection().selectAllChildren(box.querySelector("code"));
+      button.textContent = "Selected";
+    }
+    setTimeout(() => (button.textContent = "Copy"), 2000);
+  });
+  box.append(button);
+}
+</script>
+</body>
+</html>

@@ -82,6 +82,8 @@ pub enum Outcome {
     Close,
     /// Look again, at this folder or for a connected device.
     Open(Option<PathBuf>),
+    /// Look for a USB device only; a memory card won't do.
+    OpenUsb,
     /// Local copies with the keys to remember once they are converted.
     Imported(Vec<(PathBuf, String)>, String),
 }
@@ -109,7 +111,13 @@ pub struct Browser {
     thread: Option<JoinHandle<()>>,
 }
 
-fn worker(shared: &Shared, folder: Option<&Path>, tx: &Sender<Msg>, ctx: &egui::Context) {
+fn worker(
+    shared: &Shared,
+    folder: Option<&Path>,
+    usb: bool,
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+) {
     let send = |m: Msg| {
         let _ = tx.send(m);
         ctx.request_repaint();
@@ -121,6 +129,9 @@ fn worker(shared: &Shared, folder: Option<&Path>, tx: &Sender<Msg>, ctx: &egui::
         None => Device::open(Via::Auto, &shared.quit),
     }
     .and_then(|d| {
+        if usb && d.folder().is_some() {
+            anyhow::bail!(device::NOTHING_FOUND);
+        }
         let items = d.list(&shared.quit)?;
         Ok((d, items))
     });
@@ -166,12 +177,12 @@ fn worker(shared: &Shared, folder: Option<&Path>, tx: &Sender<Msg>, ctx: &egui::
 
 impl Browser {
     /// `folder` is a mounted device or card; `None` looks for a connected one.
-    pub fn open(ctx: &egui::Context, folder: Option<PathBuf>) -> Self {
+    pub fn open(ctx: &egui::Context, folder: Option<PathBuf>, usb: bool) -> Self {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = channel();
         let thread = {
             let (shared, ctx, folder) = (shared.clone(), ctx.clone(), folder.clone());
-            std::thread::spawn(move || worker(&shared, folder.as_deref(), &tx, &ctx))
+            std::thread::spawn(move || worker(&shared, folder.as_deref(), usb, &tx, &ctx))
         };
         Self {
             name: "Phone or camera".into(),
@@ -361,7 +372,7 @@ impl Browser {
                         }
                     }
                     if here.is_some() && ui.button("USB phone or camera").clicked() {
-                        out = Some(Outcome::Open(None));
+                        out = Some(Outcome::OpenUsb);
                     }
                 });
             });
@@ -782,6 +793,8 @@ impl Browser {
             }
             self.last_click = Some(i);
             self.cursor = Some(i);
+            // the arrow keys go on from here
+            self.focus = Some(i);
         }
         r.on_hover_text(&self.entries[i].label);
         !known

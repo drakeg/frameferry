@@ -147,7 +147,10 @@ fn device_items_are_picked_with_the_keyboard() {
     let mut h = window(d.path(), &[]);
     let ctx = h.ctx.clone();
     let folder = Some(d.path().join("card"));
-    h.state_mut().as_mut().unwrap().open_browser(&ctx, folder);
+    h.state_mut()
+        .as_mut()
+        .unwrap()
+        .open_browser(&ctx, folder, false);
     for _ in 0..200 {
         h.run_steps(1);
         if h.query_by_label("Select all").is_some() {
